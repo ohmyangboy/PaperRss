@@ -581,7 +581,7 @@ public struct LLMConfiguration: Codable, Hashable, Sendable {
     public var providerKind: AIProviderKind?
     public var adaptation: AIModelAdaptation
 
-    public static let `default` = LLMConfiguration(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", temperature: 0.2, targetLanguage: "简体中文", allowInsecureLocalEndpoint: false, showsAISummary: true, automaticallyGenerateSummary: false, showsSelectionExplanation: true, showsSelectionAsk: true, showsSelectionTranslation: true, customPrompt: "")
+    public static let `default` = LLMConfiguration(baseURL: "https://api.openai.com/v1", model: "gpt-6-luna", temperature: 0.2, targetLanguage: "简体中文", allowInsecureLocalEndpoint: false, showsAISummary: true, automaticallyGenerateSummary: false, showsSelectionExplanation: true, showsSelectionAsk: true, showsSelectionTranslation: true, customPrompt: "")
 
     /// DeepSeek's OpenAI-compatible endpoint expects the API root here.  The
     /// service appends `/chat/completions` itself, so users never need to guess
@@ -610,17 +610,44 @@ public struct LLMConfiguration: Codable, Hashable, Sendable {
     public var usesGeminiAPI: Bool { reasoningCapabilities.wireProtocol == .gemini }
     public var supportsDisablingReasoning: Bool { reasoningCapabilities.canDisable }
 
+    /// 官方 OpenAI 端点：https、`api.openai.com`、默认/443 端口、精确 `/v1`（可带尾斜杠）。
+    /// scheme/host 大小写无关，但不接受 query、fragment、userinfo 或其他路径，
+    /// 不能仅凭模型名把未知网关当作官方端点。
+    static func isOfficialOpenAIEndpoint(_ baseURL: String) -> Bool {
+        guard let endpoint = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              endpoint.scheme?.lowercased() == "https",
+              endpoint.host?.lowercased() == "api.openai.com",
+              endpoint.port == nil || endpoint.port == 443,
+              endpoint.path == "/v1" || endpoint.path == "/v1/",
+              endpoint.query == nil,
+              endpoint.fragment == nil,
+              endpoint.user == nil else { return false }
+        return true
+    }
+
+    static func isOfficialOpenAILuna(modelID: String, baseURL: String) -> Bool {
+        modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gpt-6-luna"
+            && isOfficialOpenAIEndpoint(baseURL)
+    }
+
     /// 聊天请求是否省略 `temperature`。默认仍发送配置值（0.2）。
     /// 这里只列传上去会 400，或官方要求不要传该字段的模型：
     /// 官方 Gemini 且 id 以 `gemini-3` 开头（字段已废弃）；
     /// Moonshot 官方 `/v1` 接口上的 `kimi-k2.5`、`kimi-k2.6`、`kimi-k2.7`、`kimi-k2-thinking`、`kimi-k3`
-    ///（温度由服务端固定；`kimi-k2.6` 思考开启为 1.0、关闭为 0.6，不能写死 1）。
+    ///（温度由服务端固定；`kimi-k2.6` 思考开启为 1.0、关闭为 0.6，不能写死 1）；
+    /// OpenAI 官方端点上的 `gpt-6-luna` 在推理开启（自动档默认 medium 或显式 effort）时省略，
+    /// 显式关闭推理（`reasoning_effort: none`）时才发送配置的采样温度。
     /// 未知网关及自托管同名模型保留配置值，不能仅凭模型名推断端点约束。
     /// 名单随模型 API 变化，改约束时同步更新本函数、architecture.md 的温度说明和对应测试。
     /// https://platform.kimi.ai/docs/api/models-overview
-    static func omitsSamplingTemperature(modelID: String, baseURL: String, usesGeminiAPI: Bool) -> Bool {
+    static func omitsSamplingTemperature(modelID: String, baseURL: String, usesGeminiAPI: Bool, reasoningMode: String = "自动") -> Bool {
         let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if usesGeminiAPI && id.hasPrefix("gemini-3") { return true }
+        if isOfficialOpenAILuna(modelID: id, baseURL: baseURL) {
+            return AIReasoningCapabilities.canonical(
+                reasoningMode.trimmingCharacters(in: .whitespacesAndNewlines)
+            ) != "关闭"
+        }
         guard let endpoint = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               endpoint.scheme?.lowercased() == "https",
               ["api.moonshot.cn", "api.moonshot.ai"].contains(endpoint.host?.lowercased() ?? ""),
@@ -657,7 +684,10 @@ public struct LLMConfiguration: Codable, Hashable, Sendable {
         providerName = try container.decodeIfPresent(String.self, forKey: .providerName) ?? "OpenAI 兼容接口"
         providerDescription = try container.decodeIfPresent(String.self, forKey: .providerDescription) ?? "用于翻译、总结和解读文章"
         baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? "https://api.openai.com/v1"
-        model = try container.decodeIfPresent(String.self, forKey: .model) ?? "gpt-4o-mini"
+        // 缺失模型时仅官方 OpenAI 端点回退到新默认 Luna；第三方端点保留旧回退常量，
+        // 与旧持久化数据兼容，之后由共享归一化按原始端点决定是否迁移。
+        model = try container.decodeIfPresent(String.self, forKey: .model)
+            ?? (Self.isOfficialOpenAIEndpoint(baseURL) ? "gpt-6-luna" : "gpt-4o-mini")
         reasoningMode = try container.decodeIfPresent(String.self, forKey: .reasoningMode) ?? "自动"
         temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.2
         targetLanguage = try container.decodeIfPresent(String.self, forKey: .targetLanguage) ?? "简体中文"

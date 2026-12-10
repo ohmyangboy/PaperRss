@@ -277,7 +277,7 @@ final class AIProviderTests: XCTestCase {
         XCTAssertTrue(gemini.supportsDisablingReasoning)
         gemini.model = "gemini-2.5-pro"
         XCTAssertFalse(gemini.supportsDisablingReasoning)
-        XCTAssertFalse(LLMConfiguration.default.supportsDisablingReasoning)
+        XCTAssertTrue(LLMConfiguration.default.supportsDisablingReasoning, "官方 Luna 可显式关闭推理")
 
         var settings = AISettings.default
         let geminiReference = AIModelReference(providerID: AIProviderID.gemini, modelID: "gemini-3.8-flash")
@@ -927,6 +927,9 @@ final class AIProviderTests: XCTestCase {
         XCTAssertEqual(gemini?.kind, .gemini)
         XCTAssertEqual(gemini?.baseURL, "https://generativelanguage.googleapis.com/v1beta/openai")
         XCTAssertEqual(gemini?.selectedModelID, "gemini-3.8-flash")
+        let openAI = settings.provider(id: AIProviderID.openAI)
+        XCTAssertEqual(openAI?.selectedModelID, "gpt-6-luna")
+        XCTAssertEqual(openAI?.models.map(\.id), ["gpt-6-luna"])
         XCTAssertEqual(settings.schema, 5)
     }
 
@@ -993,6 +996,266 @@ final class AIProviderTests: XCTestCase {
         XCTAssertEqual(repaired.provider(id: AIProviderID.gemini)?.selectedModelID, "gemini-user-model")
         XCTAssertEqual(repaired.providers.filter { $0.id == "custom.migrated.gemini" }.count, 1)
         XCTAssertEqual(repairedAgain, repaired)
+    }
+
+    func testOfficialLegacyOpenAIModelsMigrateToLunaAtomicallyAndIdempotently() throws {
+        for legacyID in ["gpt-4o-mini", "gpt-4o-mini-2024-07-18"] {
+            var stale = AIModelOption(
+                id: legacyID, displayName: "My Mini", source: .manual, isEnabled: false,
+                reasoningMode: "关闭", temperature: 0.7, adaptation: .chat
+            )
+            stale.reasoningProtocol = .deepSeek
+            stale.reasoningMetadata = AIReasoningMetadata(
+                modelID: legacyID, endpoint: "https://api.openai.com/v1",
+                fetchedAt: Date(), efforts: ["low"], canDisable: true, supportsThinking: true
+            )
+            var openAI = try XCTUnwrap(AISettings.default.provider(id: AIProviderID.openAI))
+            openAI.baseURL = "https://api.openai.com:443/v1/"
+            openAI.selectedModelID = legacyID
+            openAI.models = [stale, AIModelOption(id: "other-model", source: .manual)]
+            var features = AIFeaturePreferences.default
+            features.targetLanguage = "English"
+            features.customPrompt = "keep"
+            var configurations = try XCTUnwrap(AISettings.default.featureConfigurations)
+            configurations[.summary] = AIFeatureConfiguration(
+                isEnabled: false,
+                model: AIModelReference(providerID: openAI.id, modelID: legacyID),
+                reasoningMode: "关闭"
+            )
+            configurations[.bilingualTranslation] = AIFeatureConfiguration(
+                isEnabled: true,
+                model: AIModelReference(providerID: openAI.id, modelID: legacyID),
+                reasoningMode: "自动"
+            )
+            configurations[.selectionAsk] = AIFeatureConfiguration(
+                isEnabled: true,
+                model: AIModelReference(providerID: AIProviderID.deepSeek, modelID: "deepseek-v4-flash"),
+                reasoningMode: "自动"
+            )
+            let settings = AISettings(
+                activeProviderID: openAI.id,
+                providers: AISettings.default.providers.map { $0.id == openAI.id ? openAI : $0 },
+                features: features,
+                featureConfigurations: configurations,
+                schema: 5
+            )
+
+            let migrated = settings.migratedToCurrentSchema()
+            let provider = try XCTUnwrap(migrated.provider(id: openAI.id))
+            XCTAssertEqual(provider.selectedModelID, "gpt-6-luna", legacyID)
+            XCTAssertEqual(provider.baseURL, "https://api.openai.com/v1", legacyID)
+            XCTAssertNil(migrated.provider(id: AISettings.migratedCustomProviderID(for: AIProviderID.openAI)), legacyID)
+            XCTAssertEqual(provider.models.map(\.id), ["gpt-6-luna", "other-model"], legacyID)
+            let luna = try XCTUnwrap(provider.models.first)
+            XCTAssertFalse(luna.isEnabled, legacyID)
+            XCTAssertEqual(luna.displayName, "My Mini", legacyID)
+            XCTAssertEqual(luna.temperature, 0.7, accuracy: 0.000_001, legacyID)
+            XCTAssertEqual(luna.adaptation, .chat, legacyID)
+            XCTAssertEqual(luna.reasoningProtocol, .automatic, legacyID)
+            XCTAssertNil(luna.reasoningMetadata, legacyID)
+            let summary = try XCTUnwrap(migrated.configuration(for: .summary))
+            XCTAssertEqual(summary.model, AIModelReference(providerID: openAI.id, modelID: "gpt-6-luna"), legacyID)
+            XCTAssertFalse(summary.isEnabled, legacyID)
+            XCTAssertEqual(summary.reasoningMode, "关闭", legacyID)
+            XCTAssertEqual(
+                migrated.configuration(for: .bilingualTranslation)?.model,
+                AIModelReference(providerID: openAI.id, modelID: "gpt-6-luna"), legacyID
+            )
+            XCTAssertEqual(
+                migrated.configuration(for: .selectionAsk)?.model,
+                AIModelReference(providerID: AIProviderID.deepSeek, modelID: "deepseek-v4-flash"), legacyID
+            )
+            XCTAssertEqual(migrated.features, features, legacyID)
+            XCTAssertEqual(migrated.activeProviderID, openAI.id, legacyID)
+            XCTAssertEqual(migrated.migratedToCurrentSchema(), migrated, legacyID)
+        }
+    }
+
+    func testOfficialLegacyMigrationPrefersExistingLunaSettingsAndDedupes() throws {
+        var openAI = try XCTUnwrap(AISettings.default.provider(id: AIProviderID.openAI))
+        openAI.selectedModelID = "gpt-4o-mini"
+        openAI.models = [
+            AIModelOption(id: "gpt-4o-mini", source: .manual, isEnabled: true, temperature: 0.9),
+            AIModelOption(id: "gpt-6-luna", displayName: "My Luna", source: .manual, isEnabled: false, reasoningMode: "高", temperature: 0.33)
+        ]
+        var configurations = try XCTUnwrap(AISettings.default.featureConfigurations)
+        configurations[.summary] = AIFeatureConfiguration(
+            isEnabled: true,
+            model: AIModelReference(providerID: openAI.id, modelID: "gpt-4o-mini")
+        )
+        let settings = AISettings(
+            activeProviderID: openAI.id,
+            providers: AISettings.default.providers.map { $0.id == openAI.id ? openAI : $0 },
+            features: .default,
+            featureConfigurations: configurations,
+            schema: 5
+        )
+
+        let migrated = settings.migratedToCurrentSchema()
+        let provider = try XCTUnwrap(migrated.provider(id: openAI.id))
+        XCTAssertEqual(provider.selectedModelID, "gpt-6-luna")
+        XCTAssertEqual(provider.models.map(\.id), ["gpt-6-luna"])
+        let luna = try XCTUnwrap(provider.models.first)
+        XCTAssertEqual(luna.displayName, "My Luna")
+        XCTAssertFalse(luna.isEnabled)
+        XCTAssertEqual(luna.reasoningMode, "高")
+        XCTAssertEqual(luna.temperature, 0.33, accuracy: 0.000_001)
+        XCTAssertEqual(
+            migrated.configuration(for: .summary)?.model,
+            AIModelReference(providerID: openAI.id, modelID: "gpt-6-luna")
+        )
+        XCTAssertEqual(migrated.migratedToCurrentSchema(), migrated)
+    }
+
+    func testCustomOfficialEndpointMigratesButGatewaySameModelStaysUntouched() throws {
+        func settings(endpoint: String) -> AISettings {
+            let custom = AIProviderProfile(
+                id: "custom.fixture", kind: .customOpenAICompatible, name: "Fixture", description: "",
+                baseURL: endpoint, selectedModelID: "gpt-4o-mini",
+                models: [AIModelOption(id: "gpt-4o-mini", source: .manual)]
+            )
+            var configurations = try! XCTUnwrap(AISettings.default.featureConfigurations)
+            configurations[.summary] = AIFeatureConfiguration(
+                isEnabled: true,
+                model: AIModelReference(providerID: custom.id, modelID: "gpt-4o-mini")
+            )
+            return AISettings(
+                activeProviderID: custom.id,
+                providers: AISettings.default.providers + [custom],
+                features: .default,
+                featureConfigurations: configurations,
+                schema: 5
+            )
+        }
+
+        for endpoint in ["https://api.openai.com/v1", "https://api.openai.com/v1/", "HTTPS://API.OPENAI.COM:443/v1/", " https://api.openai.com:443/v1\n"] {
+            let migrated = settings(endpoint: endpoint).migratedToCurrentSchema()
+            let custom = try XCTUnwrap(migrated.provider(id: "custom.fixture"))
+            XCTAssertEqual(custom.selectedModelID, "gpt-6-luna", endpoint)
+            XCTAssertEqual(custom.models.map(\.id), ["gpt-6-luna"], endpoint)
+            XCTAssertEqual(
+                migrated.configuration(for: .summary)?.model,
+                AIModelReference(providerID: "custom.fixture", modelID: "gpt-6-luna"), endpoint
+            )
+        }
+        for endpoint in [
+            "http://api.openai.com/v1", "https://api.openai.com:8443/v1", "https://api.openai.com/v2",
+            "https://api.openai.com/V1", "https://proxy.api.openai.com/v1",
+            "https://api.openai.com.evil.test/v1", "https://gateway.example.test/v1"
+        ] {
+            let migrated = settings(endpoint: endpoint).migratedToCurrentSchema()
+            let custom = try XCTUnwrap(migrated.provider(id: "custom.fixture"))
+            XCTAssertEqual(custom.selectedModelID, "gpt-4o-mini", endpoint)
+            XCTAssertEqual(custom.models.map(\.id), ["gpt-4o-mini"], endpoint)
+            XCTAssertEqual(
+                migrated.configuration(for: .summary)?.model,
+                AIModelReference(providerID: "custom.fixture", modelID: "gpt-4o-mini"), endpoint
+            )
+        }
+    }
+
+    func testRepointedBuiltInOpenAIStaysGatewayWithItsFeatureReferences() throws {
+        var openAI = try XCTUnwrap(AISettings.default.provider(id: AIProviderID.openAI))
+        openAI.baseURL = "https://gateway.example.test/v1"
+        openAI.selectedModelID = "gpt-4o-mini"
+        openAI.models = [
+            AIModelOption(id: "gpt-4o-mini", source: .manual),
+            AIModelOption(id: "gateway-model", source: .manual)
+        ]
+        var configurations = try XCTUnwrap(AISettings.default.featureConfigurations)
+        configurations[.summary] = AIFeatureConfiguration(
+            isEnabled: true,
+            model: AIModelReference(providerID: openAI.id, modelID: "gpt-4o-mini"),
+            reasoningMode: "自动"
+        )
+        configurations[.bilingualTranslation] = AIFeatureConfiguration(
+            isEnabled: false,
+            model: AIModelReference(providerID: openAI.id, modelID: "gateway-model"),
+            reasoningMode: "关闭"
+        )
+        let settings = AISettings(
+            activeProviderID: openAI.id,
+            providers: AISettings.default.providers.map { $0.id == openAI.id ? openAI : $0 },
+            features: .default,
+            featureConfigurations: configurations,
+            schema: 5
+        )
+
+        let migrated = settings.migratedToCurrentSchema()
+        let customID = AISettings.migratedCustomProviderID(for: AIProviderID.openAI)
+        let custom = try XCTUnwrap(migrated.provider(id: customID))
+        XCTAssertEqual(custom.baseURL, "https://gateway.example.test/v1")
+        XCTAssertEqual(custom.selectedModelID, "gpt-4o-mini")
+        XCTAssertEqual(custom.models.map(\.id), ["gpt-4o-mini", "gateway-model"])
+        XCTAssertEqual(migrated.activeProviderID, customID)
+        XCTAssertEqual(
+            migrated.configuration(for: .summary)?.model,
+            AIModelReference(providerID: customID, modelID: "gpt-4o-mini")
+        )
+        let bilingual = try XCTUnwrap(migrated.configuration(for: .bilingualTranslation))
+        XCTAssertEqual(bilingual.model, AIModelReference(providerID: customID, modelID: "gateway-model"))
+        XCTAssertFalse(bilingual.isEnabled)
+        XCTAssertEqual(bilingual.reasoningMode, "关闭")
+        let canonical = try XCTUnwrap(migrated.provider(id: AIProviderID.openAI))
+        XCTAssertEqual(canonical.baseURL, "https://api.openai.com/v1")
+        XCTAssertEqual(canonical.selectedModelID, "gpt-6-luna")
+        XCTAssertEqual(migrated.migratedToCurrentSchema(), migrated)
+    }
+
+    func testLegacyOfficialConfigurationRestoresAsLunaThroughSharedMigration() throws {
+        for legacyID in ["gpt-4o-mini", "gpt-4o-mini-2024-07-18"] {
+            var legacy = LLMConfiguration.default
+            legacy.baseURL = "https://api.openai.com:443/v1/"
+            legacy.model = legacyID
+            legacy.customPrompt = "restore keep"
+
+            let migrated = AISettings.migrated(from: legacy)
+            XCTAssertEqual(migrated.activeProviderID, AIProviderID.openAI, legacyID)
+            XCTAssertEqual(migrated.activeProvider?.selectedModelID, "gpt-6-luna", legacyID)
+            XCTAssertEqual(migrated.resolvedConfiguration().model, "gpt-6-luna", legacyID)
+            XCTAssertEqual(migrated.features.customPrompt, "restore keep", legacyID)
+        }
+
+        var gateway = LLMConfiguration.default
+        gateway.baseURL = "https://gateway.example.test/v1"
+        gateway.model = "gpt-4o-mini"
+        let gatewayMigrated = AISettings.migrated(from: gateway)
+        XCTAssertEqual(gatewayMigrated.activeProviderID, AIProviderID.migratedLegacy)
+        XCTAssertEqual(gatewayMigrated.activeProvider?.selectedModelID, "gpt-4o-mini")
+    }
+
+    func testMissingBuiltInOpenAIProviderIsRestoredWithLunaPreset() throws {
+        let deepSeek = try XCTUnwrap(AISettings.default.provider(id: AIProviderID.deepSeek))
+        let settings = AISettings(activeProviderID: deepSeek.id, providers: [deepSeek], features: .default, schema: 5)
+
+        let migrated = settings.migratedToCurrentSchema()
+
+        XCTAssertEqual(migrated.provider(id: AIProviderID.openAI)?.selectedModelID, "gpt-6-luna")
+        XCTAssertEqual(migrated.provider(id: AIProviderID.deepSeek)?.selectedModelID, "deepseek-v4-flash")
+    }
+
+    @MainActor
+    func testSaveAISettingsEntryPointMigratesOfficialLegacyOpenAI() throws {
+        let store = AppStore(testDatabase: .empty, feedFetcher: { _ in
+            FeedFetchResult.notModified(etag: nil, lastModified: nil)
+        })
+        var openAI = try XCTUnwrap(store.aiSettings.provider(id: AIProviderID.openAI))
+        openAI.selectedModelID = "gpt-4o-mini"
+        openAI.models = [AIModelOption(id: "gpt-4o-mini", source: .manual)]
+        var settings = store.aiSettings
+        settings = settings.updatingProvider(openAI)
+        settings = settings.updatingFeature(.summary, configuration: AIFeatureConfiguration(
+            isEnabled: true,
+            model: AIModelReference(providerID: openAI.id, modelID: "gpt-4o-mini")
+        ))
+
+        store.saveAISettings(settings)
+
+        XCTAssertEqual(store.aiSettings.provider(id: AIProviderID.openAI)?.selectedModelID, "gpt-6-luna")
+        XCTAssertEqual(
+            store.aiSettings.configuration(for: .summary)?.model,
+            AIModelReference(providerID: openAI.id, modelID: "gpt-6-luna")
+        )
     }
 
     func testProviderValidationRejectsCompletionURLAndRemoteHTTPButAllowsExplicitLocalHTTP() throws {
