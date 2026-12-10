@@ -786,6 +786,26 @@ final class PaperRssCoreTests: XCTestCase {
         XCTAssertEqual(configuration.customPrompt, "")
     }
 
+    func testLLMConfigurationDefaultAndMissingModelFallbackFollowEndpoint() throws {
+        XCTAssertEqual(LLMConfiguration.default.model, "gpt-6-luna")
+        XCTAssertEqual(LLMConfiguration.default.baseURL, "https://api.openai.com/v1")
+
+        let missingAll = try JSONDecoder().decode(LLMConfiguration.self, from: Data("{}".utf8))
+        XCTAssertEqual(missingAll.model, "gpt-6-luna")
+
+        let officialVariant = try JSONDecoder().decode(
+            LLMConfiguration.self,
+            from: Data(#"{"baseURL":"https://api.openai.com:443/v1/"}"#.utf8)
+        )
+        XCTAssertEqual(officialVariant.model, "gpt-6-luna")
+
+        let thirdParty = try JSONDecoder().decode(
+            LLMConfiguration.self,
+            from: Data(#"{"baseURL":"https://gateway.example.test/v1"}"#.utf8)
+        )
+        XCTAssertEqual(thirdParty.model, "gpt-4o-mini")
+    }
+
     func testLLMConfigurationEncodesAndDecodesCustomPrompt() throws {
         var configuration = LLMConfiguration.default
         configuration.customPrompt = "请用通俗易懂的口语解释"

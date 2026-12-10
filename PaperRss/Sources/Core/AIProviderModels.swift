@@ -547,7 +547,7 @@ public struct AISettings: Codable, Hashable, Sendable {
                 name: "OpenAI 兼容接口",
                 description: "用于翻译、总结和解读文章",
                 baseURL: "https://api.openai.com/v1",
-                selectedModelID: "gpt-4o-mini"
+                selectedModelID: "gpt-6-luna"
             ),
             AIProviderProfile(
                 id: AIProviderID.gemini,
@@ -720,7 +720,80 @@ public struct AISettings: Codable, Hashable, Sendable {
     /// endpoint. Such an endpoint becomes a stable custom profile while the
     /// built-in profile returns to its official connection identity.
     public func migratedToCurrentSchema() -> AISettings {
-        let referencedModelIDs = Dictionary(grouping: (featureConfigurations ?? [:]).values.compactMap(\.model), by: \.providerID)
+        // Luna 迁移必须在规范化重建供应商之前按原始端点判断：只有原始端点严格为
+        // OpenAI 官方版本、且模型精确为旧别名/快照的供应商才迁移。被改指向网关的
+        // 内置供应商、第三方网关同名模型都保留原样，之后由既有重建逻辑拆为自定义
+        // 供应商。原子替换 models、selectedModelID 与全部功能引用后再走 sanitized，
+        // 已有 Luna 时去重并优先保留其设置；新 Luna 不沿用旧模型的推理元数据。
+        let legacyOpenAIModelIDs: Set<String> = ["gpt-4o-mini", "gpt-4o-mini-2024-07-18"]
+        func isLegacyOpenAIModel(_ modelID: String) -> Bool {
+            legacyOpenAIModelIDs.contains(modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+        let lunaEligibleProviderIDs = Set(
+            providers.filter { LLMConfiguration.isOfficialOpenAIEndpoint($0.baseURL) }.map(\.id)
+        )
+        let legacyReferencedProviderIDs = Set((featureConfigurations ?? [:]).values.compactMap(\.model)
+            .filter { lunaEligibleProviderIDs.contains($0.providerID) && isLegacyOpenAIModel($0.modelID) }
+            .map(\.providerID))
+        func applyingLunaMigration(to provider: AIProviderProfile) -> AIProviderProfile {
+            let needsSelectedMigration = isLegacyOpenAIModel(provider.selectedModelID)
+            let hasLegacyModel = provider.models.contains { isLegacyOpenAIModel($0.id) }
+            guard needsSelectedMigration || hasLegacyModel
+                    || legacyReferencedProviderIDs.contains(provider.id) else { return provider }
+            let existingLuna = provider.models.first {
+                $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == "gpt-6-luna"
+            }
+            var models: [AIModelOption] = []
+            var migratedLuna: AIModelOption?
+            for model in provider.models {
+                if isLegacyOpenAIModel(model.id) {
+                    if existingLuna == nil, migratedLuna == nil {
+                        var luna = AIModelOption(
+                            id: "gpt-6-luna",
+                            displayName: model.displayName == model.id ? nil : model.displayName,
+                            source: model.source,
+                            isEnabled: model.isEnabled,
+                            reasoningMode: model.reasoningMode,
+                            temperature: model.temperature,
+                            adaptation: model.adaptation
+                        )
+                        luna.reasoningProtocol = .automatic
+                        luna.reasoningMetadata = nil
+                        migratedLuna = luna
+                        models.append(luna)
+                    }
+                    continue
+                }
+                models.append(model)
+            }
+            if existingLuna == nil, migratedLuna == nil {
+                models.append(AIModelOption(
+                    id: "gpt-6-luna",
+                    source: .manual,
+                    reasoningMode: provider.reasoningMode,
+                    temperature: provider.temperature
+                ))
+            }
+            return provider.replacing(
+                selectedModelID: needsSelectedMigration ? "gpt-6-luna" : provider.selectedModelID,
+                models: models
+            )
+        }
+        let sourceProviders = providers.map { provider in
+            guard lunaEligibleProviderIDs.contains(provider.id) else { return provider }
+            return applyingLunaMigration(to: provider)
+        }
+        let sourceFeatureConfigurations = featureConfigurations?.mapValues { configuration in
+            guard let reference = configuration.model,
+                  lunaEligibleProviderIDs.contains(reference.providerID),
+                  isLegacyOpenAIModel(reference.modelID) else { return configuration }
+            return AIFeatureConfiguration(
+                isEnabled: configuration.isEnabled,
+                model: AIModelReference(providerID: reference.providerID, modelID: "gpt-6-luna"),
+                reasoningMode: configuration.reasoningMode
+            )
+        }
+        let referencedModelIDs = Dictionary(grouping: (sourceFeatureConfigurations ?? [:]).values.compactMap(\.model), by: \.providerID)
             .mapValues { Set($0.map(\.modelID)) }
 
         func migratedModels(for provider: AIProviderProfile) -> [AIModelOption] {
@@ -749,14 +822,15 @@ public struct AISettings: Codable, Hashable, Sendable {
 
         var result: [AIProviderProfile] = []
         var activeID = activeProviderID
+        var repointedOpenAICustomID: String?
         let defaults = Self.default.providers
         let builtInIDs = Set(defaults.map(\.id))
-        var customProviders = providers.filter { !builtInIDs.contains($0.id) }.map {
+        var customProviders = sourceProviders.filter { !builtInIDs.contains($0.id) }.map {
             $0.replacing(models: migratedModels(for: $0))
         }
 
         for canonical in defaults {
-            guard let existing = provider(id: canonical.id) else {
+            guard let existing = sourceProviders.first(where: { $0.id == canonical.id }) else {
                 result.append(canonical)
                 continue
             }
@@ -764,7 +838,12 @@ public struct AISettings: Codable, Hashable, Sendable {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
             let officialBase = canonical.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-            if oldBase != officialBase {
+            // OpenAI 按严格官方端点判断是否被改址：443/尾斜杠等官方写法不再误拆出
+            // 自定义副本；其余内置仍沿用既有字符串比较。
+            let isRepointed = canonical.id == AIProviderID.openAI
+                ? !LLMConfiguration.isOfficialOpenAIEndpoint(existing.baseURL)
+                : oldBase != officialBase
+            if isRepointed {
                 let customID = Self.migratedCustomProviderID(for: existing.id)
                 if !customProviders.contains(where: { $0.id == customID }) {
                     customProviders.append(AIProviderProfile(
@@ -782,11 +861,17 @@ public struct AISettings: Codable, Hashable, Sendable {
                     ))
                 }
                 if activeID == existing.id { activeID = customID }
+                if canonical.id == AIProviderID.openAI { repointedOpenAICustomID = customID }
             }
 
+            // 规范内置副本本身是官方端点：被改址时仅副本迁移（保证再次归一化幂等），
+            // 已创建的网关自定义副本与跟随它的功能引用保持不变。
+            let canonicalExisting = canonical.id == AIProviderID.openAI && isRepointed
+                ? applyingLunaMigration(to: existing.replacing(baseURL: canonical.baseURL))
+                : existing
             let selectedModel = canonical.id == AIProviderID.gemini && existing.selectedModelID == "gemini-3.7-flash"
                 ? "gemini-3.8-flash"
-                : existing.selectedModelID
+                : canonicalExisting.selectedModelID
             result.append(AIProviderProfile(
                 id: canonical.id,
                 kind: canonical.kind,
@@ -795,7 +880,7 @@ public struct AISettings: Codable, Hashable, Sendable {
                 description: canonical.description,
                 baseURL: canonical.baseURL,
                 selectedModelID: selectedModel,
-                models: migratedModels(for: existing),
+                models: migratedModels(for: canonicalExisting),
                 reasoningMode: existing.reasoningMode,
                 temperature: existing.temperature,
                 allowInsecureLocalEndpoint: false
@@ -803,13 +888,13 @@ public struct AISettings: Codable, Hashable, Sendable {
         }
 
         result.append(contentsOf: customProviders)
-        let migratedConfigurations: [AIFeatureKind: AIFeatureConfiguration]
-        if schema >= Self.schemaVersion, let featureConfigurations {
-            migratedConfigurations = featureConfigurations
-        } else if schema >= 4, let featureConfigurations {
-            migratedConfigurations = featureConfigurations.mapValues { configuration in
+        var migratedConfigurations: [AIFeatureKind: AIFeatureConfiguration]
+        if schema >= Self.schemaVersion, let sourceFeatureConfigurations {
+            migratedConfigurations = sourceFeatureConfigurations
+        } else if schema >= 4, let sourceFeatureConfigurations {
+            migratedConfigurations = sourceFeatureConfigurations.mapValues { configuration in
                 guard let reference = configuration.model,
-                      let provider = providers.first(where: { $0.id == reference.providerID }) else {
+                      let provider = sourceProviders.first(where: { $0.id == reference.providerID }) else {
                     return configuration
                 }
                 let legacyReasoning = provider.models.first(where: { $0.id == reference.modelID })?.reasoningMode
@@ -833,6 +918,19 @@ public struct AISettings: Codable, Hashable, Sendable {
                 ))
             })
         }
+        // 被改址到网关的内置 OpenAI 供应商已拆为自定义副本，其功能引用应跟随
+        // 网关副本（模型不变），不能被规范内置的官方副本静默接管。
+        if let repointedOpenAICustomID {
+            migratedConfigurations = migratedConfigurations.mapValues { configuration in
+                guard let reference = configuration.model,
+                      reference.providerID == AIProviderID.openAI else { return configuration }
+                return AIFeatureConfiguration(
+                    isEnabled: configuration.isEnabled,
+                    model: AIModelReference(providerID: repointedOpenAICustomID, modelID: reference.modelID),
+                    reasoningMode: configuration.reasoningMode
+                )
+            }
+        }
         let settings = AISettings(
             activeProviderID: activeID,
             providers: result,
@@ -851,7 +949,7 @@ public struct AISettings: Codable, Hashable, Sendable {
         let target: (id: String, kind: AIProviderKind)
         if configuration.usesDeepSeekAPI {
             target = (AIProviderID.deepSeek, .deepSeek)
-        } else if normalizedBaseURL == "https://api.openai.com/v1" {
+        } else if LLMConfiguration.isOfficialOpenAIEndpoint(configuration.baseURL) {
             target = (AIProviderID.openAI, .openAICompatible)
         } else if normalizedBaseURL == "https://generativelanguage.googleapis.com/v1beta/openai" {
             target = (AIProviderID.gemini, .gemini)
@@ -960,7 +1058,7 @@ public struct AIExecutionContext: Hashable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         let effectiveReasoning = AIReasoningCapabilities.canonical(configuration.reasoningMode)
-        let effectiveTemperature = LLMConfiguration.omitsSamplingTemperature(modelID: normalizedModel, baseURL: configuration.baseURL, usesGeminiAPI: configuration.usesGeminiAPI)
+        let effectiveTemperature = LLMConfiguration.omitsSamplingTemperature(modelID: normalizedModel, baseURL: configuration.baseURL, usesGeminiAPI: configuration.usesGeminiAPI, reasoningMode: configuration.reasoningMode)
             ? "omitted"
             : String(configuration.temperature)
 

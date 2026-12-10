@@ -191,6 +191,98 @@ final class AIReasoningCapabilitiesTests: XCTestCase {
         }
     }
 
+    func testOfficialLunaAutoOmitsTemperatureAndExplicitOffSendsNone() throws {
+        func decode(_ request: URLRequest) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        }
+        var value = config("https://api.openai.com/v1", "gpt-6-luna")
+        XCTAssertEqual(value.reasoningCapabilities.wireProtocol, .openAI)
+        XCTAssertTrue(value.reasoningCapabilities.modes.contains("关闭"))
+        XCTAssertTrue(value.supportsDisablingReasoning)
+
+        var payload = try body(value)
+        XCTAssertEqual(payload["model"] as? String, "gpt-6-luna")
+        XCTAssertNil(payload["temperature"])
+        XCTAssertNil(payload["reasoning_effort"])
+        XCTAssertNil(payload["thinking"])
+        XCTAssertNil(payload["max_tokens"])
+        let overriddenAuto = try LLMService().makeRequest(
+            prompt: "Test", system: "Test", configuration: value, apiKey: "", stream: false, overrideTemperature: 0.9
+        )
+        XCTAssertNil(try decode(overriddenAuto)["temperature"])
+
+        value.reasoningMode = "高"
+        payload = try body(value)
+        XCTAssertEqual(payload["reasoning_effort"] as? String, "high")
+        XCTAssertNil(payload["temperature"])
+
+        value.reasoningMode = "关闭"
+        payload = try body(value)
+        XCTAssertEqual(payload["reasoning_effort"] as? String, "none")
+        XCTAssertEqual(try XCTUnwrap(payload["temperature"] as? NSNumber).doubleValue, 0.2, accuracy: 0.000_001)
+        XCTAssertNil(payload["thinking"])
+        let overriddenOff = try LLMService().makeRequest(
+            prompt: "Test", system: "Test", configuration: value, apiKey: "", stream: false, overrideTemperature: 0.9
+        )
+        XCTAssertEqual(try XCTUnwrap(decode(overriddenOff)["temperature"] as? NSNumber).doubleValue, 0.9, accuracy: 0.000_001)
+
+        value.reasoningMode = "自动"
+        let forced = try LLMService().makeRequest(
+            prompt: "Test", system: "Test", configuration: value, apiKey: "", stream: false, forceDisableReasoning: true
+        )
+        let forcedPayload = try decode(forced)
+        XCTAssertEqual(forcedPayload["reasoning_effort"] as? String, "none")
+        XCTAssertEqual(try XCTUnwrap(forcedPayload["temperature"] as? NSNumber).doubleValue, 0.2, accuracy: 0.000_001)
+    }
+
+    func testOfficialLunaPolicyDoesNotLeakToGatewayOrOtherOpenAIModels() throws {
+        for endpoint in ["https://api.openai.com:443/v1/", "HTTPS://API.OPENAI.COM/v1"] {
+            let payload = try body(config(endpoint, "gpt-6-luna"))
+            XCTAssertNil(payload["temperature"], endpoint)
+            XCTAssertNil(payload["reasoning_effort"], endpoint)
+        }
+
+        var gateway = config("https://gateway.example.test/v1", "gpt-6-luna")
+        var payload = try body(gateway)
+        XCTAssertEqual(try XCTUnwrap(payload["temperature"] as? NSNumber).doubleValue, 0.2, accuracy: 0.000_001)
+        XCTAssertNil(payload["reasoning_effort"])
+        gateway.reasoningMode = "关闭"
+        XCTAssertThrowsError(try body(gateway))
+
+        for model in ["gpt-6-luna-variant", "gpt-4o-mini"] {
+            let other = try body(config("https://api.openai.com/v1", model))
+            XCTAssertEqual(try XCTUnwrap(other["temperature"] as? NSNumber).doubleValue, 0.2, accuracy: 0.000_001, model)
+            XCTAssertNil(other["reasoning_effort"], model)
+        }
+    }
+
+    func testLunaFingerprintSharesTemperaturePolicyWithoutChangingOtherModels() {
+        func fingerprint(_ value: LLMConfiguration) -> String {
+            AIExecutionContext(providerID: "custom", providerKind: .customOpenAICompatible, configuration: value)
+                .fingerprint(for: .summary, promptVersion: 1)
+        }
+        var luna = config("https://api.openai.com/v1", "gpt-6-luna")
+        let autoLow = fingerprint(luna)
+        luna.temperature = 0.9
+        XCTAssertEqual(autoLow, fingerprint(luna), "Luna 自动档不发送温度，指纹不应随温度变化")
+        luna.reasoningMode = "关闭"
+        luna.temperature = 0.2
+        let offLow = fingerprint(luna)
+        luna.temperature = 0.9
+        XCTAssertNotEqual(offLow, fingerprint(luna), "Luna 关闭时发送温度，指纹应随温度变化")
+        XCTAssertNotEqual(autoLow, offLow)
+
+        var mini = config("https://api.openai.com/v1", "gpt-4o-mini")
+        let miniLow = fingerprint(mini)
+        mini.temperature = 0.9
+        XCTAssertNotEqual(miniLow, fingerprint(mini), "非 Luna 官方模型温度指纹保持不变")
+
+        var gemini = config("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3-flash")
+        let geminiLow = fingerprint(gemini)
+        gemini.temperature = 0.9
+        XCTAssertEqual(geminiLow, fingerprint(gemini), "Gemini 3.x 温度省略策略保持不变")
+    }
+
     func testOfficialLanguageAliasesAndLiteSubset() throws {
         XCTAssertEqual(try LLMService.translationLanguage("zh_tw"), "Traditional Chinese")
         XCTAssertEqual(try LLMService.translationLanguage("繁体中文"), "Traditional Chinese")

@@ -476,13 +476,15 @@ public struct LLMService: Sendable {
             "messages": configuration.resolvedAdaptation == .userMessage
                 ? [["role": "user", "content": system + "\n\n" + prompt]]
                 : [["role": "system", "content": system], ["role": "user", "content": prompt]]]
-        if !LLMConfiguration.omitsSamplingTemperature(modelID: normalizedModel, baseURL: configuration.baseURL, usesGeminiAPI: configuration.usesGeminiAPI) {
-            body["temperature"] = overrideTemperature ?? configuration.temperature
-        }
         let capability = configuration.reasoningCapabilities
         let mode = forceDisableReasoning && capability.canDisable ? "关闭" : AIReasoningCapabilities.canonical(configuration.reasoningMode)
         // 无效旧选项必须显式重选，不能在界面显示关闭、请求却自动开启。
         guard mode == "自动" || capability.accepts(mode) else { throw LLMServiceError.unsupportedReasoning }
+        // 温度省略与最终有效推理模式共用同一策略（Luna 自动/显式 effort 省略、关闭时发送），
+        // 强制关闭时也按关闭后模式决定；Kimi/Gemini 等固定温度模型不受推理模式影响。
+        if !LLMConfiguration.omitsSamplingTemperature(modelID: normalizedModel, baseURL: configuration.baseURL, usesGeminiAPI: configuration.usesGeminiAPI, reasoningMode: mode) {
+            body["temperature"] = overrideTemperature ?? configuration.temperature
+        }
         if mode != "自动" {
             let off = mode == "关闭"
             let effort = mode == "开启" || off ? nil : mode
@@ -499,7 +501,7 @@ public struct LLMService: Sendable {
                 reasoning["effort"] = effort
                 body["reasoning"] = reasoning
                 body["provider"] = ["require_parameters": true]
-            case .openAI: body["reasoning_effort"] = effort
+            case .openAI: body["reasoning_effort"] = off ? "none" : effort
             case .automatic: break
             }
         }

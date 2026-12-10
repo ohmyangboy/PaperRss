@@ -50,6 +50,18 @@ extension LLMConfiguration {
             return result(metadata.efforts, metadata.canDisable, metadata.supportsThinking, "模型目录")
         }
         let id = model.lowercased().replacingOccurrences(of: "models/", with: "")
+        // OpenAI 官方端点的 Luna：自动档由服务端默认 medium，显式关闭发送 none。
+        // 仅在协议未被手动覆盖为其他协议时按官方端点声明能力；未知网关同名模型不变。
+        if LLMConfiguration.isOfficialOpenAILuna(modelID: id, baseURL: baseURL),
+           wire == .automatic || wire == .openAI {
+            return AIReasoningCapabilities(
+                wireProtocol: .openAI,
+                efforts: ["low", "medium", "high"],
+                canDisable: true,
+                supportsThinking: true,
+                source: reasoningProtocol != .automatic ? "手动协议" : "官方协议规则"
+            )
+        }
         // 2026-09-06 核验；完整档位未由多数供应商的 /models 暴露。
         // https://api-docs.deepseek.com/guides/thinking_mode/
         // https://ai.google.dev/gemini-api/docs/openai
