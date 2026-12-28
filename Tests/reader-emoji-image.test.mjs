@@ -173,6 +173,22 @@ test('twemoji CDN 路径与 :shortcode: alt 都能识别', () => {
   assert.equal(shortcodeAlt.classList.contains('paper-emoji'), true);
 });
 
+test('#63 旧缓存中 128px 的微信表情由目录识别，加载前就能排入文字流', () => {
+  const cached = new FakeElement('img', {
+    src: 'https://example.com/assets/we-emoji/v1.3.13/Expression_86@2x.png',
+    alt: '微信表情',
+  });
+  cached.naturalWidth = 128;
+  cached.rect = { width: 128, height: 128 };
+  const lazy = new FakeElement('img', { src: 'https://example.com/assets/we-emoji/face/smile.png' });
+  lazy.complete = false;
+  const photo = new FakeElement('img', { src: 'https://example.com/photos/we-emoji-cover.png?ref=/we-emoji/' });
+  runClassifier([cached, lazy, photo]);
+  assert.equal(cached.classList.contains('paper-emoji'), true);
+  assert.equal(lazy.classList.contains('paper-emoji'), true);
+  assert.equal(photo.classList.contains('paper-emoji'), false);
+});
+
 test('正文照片（大图、无声明小尺寸、无 emoji 信号）不受影响', () => {
   const photo = new FakeElement('img', {
     src: 'https://example.com/photos/cover-hires.jpg',

@@ -1443,8 +1443,17 @@ public enum ArticleExtractor {
             if let height = attrMap["height"], let num = Int(height), num > 0, num <= 10_000 {
                 attributes.append(" height=\"\(num)\"")
             }
+            var classes: [String] = []
             if let alignment = extractImageAlignment(attrMap: attrMap) {
-                attributes.append(" class=\"paper-align-\(alignment)\"")
+                classes.append("paper-align-\(alignment)")
+            }
+            // 高分辨率表情可能没有尺寸或特殊 URL。仅保留语义提示，由阅读器检查画廊等上下文后应用样式。
+            if let tokens = attrMap["class"]?.lowercased().split(whereSeparator: { $0.isWhitespace }),
+               tokens.contains(where: { ["emoji", "twemoji", "wechat-emoji", "we-emoji", "paper-emoji-hint"].contains($0) }) {
+                classes.append("paper-emoji-hint")
+            }
+            if !classes.isEmpty {
+                attributes.append(" class=\"\(classes.joined(separator: " "))\"")
             }
 
             attributes.append(" loading=\"\(eagerImage ? "eager" : "lazy")\"")

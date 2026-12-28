@@ -369,6 +369,20 @@ final class ArticleMarkupNormalizationTests: XCTestCase {
         XCTAssertFalse(content.html.contains("some-theme-hook"), "未知主题 class 不得透传")
     }
 
+    func testEmojiHintSurvivesSanitizationWithoutPassingThroughSourceStyles() {
+        let raw = """
+        <p>加油<img src="/assets/icon.png" class="not-prose wechat-emoji alignleft" style="display:block">
+        <img src="/photos/cover.png" class="emoji-banner"></p>
+        """
+        let html = ArticleExtractor.content(from: raw, baseURL: URL(string: "https://example.com")).html
+        XCTAssertTrue(html.contains(#"class="paper-align-left paper-emoji-hint""#))
+        XCTAssertEqual(html.components(separatedBy: "paper-emoji-hint").count - 1, 1)
+        XCTAssertFalse(html.contains("not-prose"))
+        XCTAssertFalse(html.contains("wechat-emoji"))
+        XCTAssertFalse(html.contains("style="))
+        XCTAssertEqual(ArticleExtractor.sanitizedHTML(html), html)
+    }
+
     func testSanitizerAlignmentOutputIsIdempotent() {
         let raw = "<img src=\"https://example.com/i.png\" align=\"left\">"
         let firstPass = ArticleExtractor.content(from: raw, baseURL: nil).html

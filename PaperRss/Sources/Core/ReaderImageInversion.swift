@@ -36,7 +36,8 @@ public enum ReaderImageInversion {
     /// 同一组 token：它们不参与反相分析，也不占用每篇的图片预算。
     static func isDecorativeURL(_ url: URL) -> Bool {
         let source = url.absoluteString.lowercased()
-        return source.contains("/emoji/") || source.contains("twemoji") || source.contains("avatar")
+        return source.contains("/emoji/") || url.path.lowercased().contains("/we-emoji/")
+            || source.contains("twemoji") || source.contains("avatar")
     }
 
     // MARK: - SVG

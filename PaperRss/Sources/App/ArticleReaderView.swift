@@ -4825,7 +4825,7 @@ enum PaperReaderBridge {
     /// 当内容大图（块级、居中、描边），这类小图于是每张独占一行。
     /// 此脚本按三层通用信号给这类 img 打上 `paper-emoji` 受控类，行内化回归文字流：
     /// 1. 声明尺寸：已声明的一边 ≤48px，另一边缺省或同样 ≤48px；
-    /// 2. URL 特征：含 emoji/avatar 命名段（含 twemoji 与头像占位图）；
+    /// 2. 表情类名、短代码或 URL 特征（含旧缓存中的 we-emoji 目录与头像占位图）；
     /// 3. 加载后实测：宽高渲染尺寸均 ≤48px（覆盖无任何声明与命名特征的站点）。
     /// 前两层立即生效；第三层在 load 事件后测量，缓存旧文章同样生效。
     static let imageEmojiScript = WKUserScript(
@@ -4833,6 +4833,7 @@ enum PaperReaderBridge {
         (() => {
           const EMOJI_MAX = 48;
           const hasEmojiURL = source => source.includes("/emoji/")
+            || source.split(/[?#]/, 1)[0].includes("/we-emoji/")
             || source.includes("twemoji")
             || source.includes("avatar");
           const shortcode = value => /^:[a-z0-9_+\\-]+:$/i.test(String(value || "").trim());
@@ -4891,11 +4892,11 @@ enum PaperReaderBridge {
             }
           };
           document.querySelectorAll("img").forEach(image => {
-            if (image.complete) {
-              classify(image);
-              return;
+            // 懒加载图片也要在画廊分组前识别，只有实测尺寸需要等待 load。
+            classify(image);
+            if (!image.complete && !image.classList.contains("paper-emoji")) {
+              image.addEventListener("load", () => classify(image), { once: true });
             }
-            image.addEventListener("load", () => classify(image), { once: true });
           });
         })();
         """,

@@ -303,9 +303,9 @@ struct ReaderImageInversionProbeMain {
     }
 
     private static func extractStyle(named name: String, from source: String) throws -> String {
-        guard let start = source.range(of: "private let \(name) = \"\"\"\n"),
+        guard let start = source.range(of: "let \(name) = \"\"\"\n"),
               let end = source.range(of: "\n\"\"\"", range: start.upperBound..<source.endIndex) else {
-            throw ProbeError.missing("private let \(name)")
+            throw ProbeError.missing("let \(name)")
         }
         return String(source[start.upperBound..<end.lowerBound])
     }

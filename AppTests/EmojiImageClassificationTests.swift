@@ -1,3 +1,4 @@
+import PaperRssCore
 import XCTest
 import WebKit
 @testable import PaperRssDesktop
@@ -82,6 +83,36 @@ final class EmojiImageClassificationTests: XCTestCase, WKNavigationDelegate {
         XCTAssertEqual(result?["avatarOuterWrapped"], true)
         XCTAssertEqual(result?["hero"], false, "内容大图不得被误判")
         XCTAssertEqual(result?["tinyRenderedSmall"], true, "加载后实测小图必须兜底行内化")
+    }
+
+    func testHighResolutionEmojiStaysBesideTextAfterExtraction() async throws {
+        // #63：相同的 128px 资源，只让源站明确标注的表情跟随文字排版。
+        let raw = """
+        <p><u>加油</u><img src="/icon.png" class="not-prose wechat-emoji" alt="微信表情"></p>
+        <p><img src="/icon.png" alt="插图"></p>
+        """
+        let html = ArticleExtractor.content(from: raw, baseURL: URL(string: "https://example.com")).html
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='128' height='128'></svg>"
+        let fixture = "data:image/svg+xml;base64," + Data(svg.utf8).base64EncodedString()
+        let body = html.replacingOccurrences(of: "https://example.com/icon.png", with: fixture)
+        try await load("<style>\(paperArticleStyle)</style>\(body)")
+
+        let result = try await run("""
+        const [emoji, photo] = document.querySelectorAll('img');
+        const text = document.querySelector('u').getBoundingClientRect();
+        const icon = emoji.getBoundingClientRect();
+        return {
+          loaded: emoji.naturalWidth === 128 && photo.naturalWidth === 128,
+          inline: getComputedStyle(emoji).display === 'inline-block' &&
+            icon.left >= text.right - 1 && icon.top < text.bottom && icon.bottom > text.top,
+          textSize: icon.width > 0 && icon.width < 1.3 * parseFloat(getComputedStyle(emoji).fontSize),
+          photo: getComputedStyle(photo).display === 'block' && photo.getBoundingClientRect().width >= 128
+        };
+        """) as? [String: Bool]
+        XCTAssertEqual(result?["loaded"], true)
+        XCTAssertEqual(result?["inline"], true)
+        XCTAssertEqual(result?["textSize"], true)
+        XCTAssertEqual(result?["photo"], true)
     }
 
     func testTableCellImageKeepsTableStructureAfterClassification() async throws {

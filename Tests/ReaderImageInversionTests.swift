@@ -107,6 +107,7 @@ final class ReaderImageInversionTests: XCTestCase {
     func testDecorativeURLsAreExcludedFromAnalysis() {
         for source in [
             "https://x.com/emoji/a.png",
+            "https://example.com/assets/we-emoji/v1.3.13/Expression_86@2x.png",
             "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/1f600.png",
             "https://gravatar.com/avatar/abc",
             "https://cdn-static.example.com/ui/otter_avatar_placeholder_240511.png"
@@ -118,6 +119,9 @@ final class ReaderImageInversionTests: XCTestCase {
         }
         XCTAssertFalse(ReaderImageInversion.isDecorativeURL(
             URL(string: "https://mmbiz.qpic.cn/mmbiz_png/xyz")!
+        ))
+        XCTAssertFalse(ReaderImageInversion.isDecorativeURL(
+            URL(string: "https://example.com/photos/we-emoji-cover.png?ref=/we-emoji/")!
         ))
     }
 }
