@@ -1,5 +1,25 @@
 # 更新记录 / Changelog
 
+## v1.5.3 · Build 50 · 2026-12-29
+
+本次补丁改善列表滚动和正文阅读体验，推荐所有用户升级。
+
+- **文章列表** 改善配图加载和方向键居中动画，长按跨页时更容易跟上选中行。
+- **正文阅读** 加快首篇文章打开和长文跳读，修复部分微信公众号表情无法随文字行内显示的问题。
+- **订阅管理** 导入 OPML 时可指定账号，也可以拖动订阅跨账号复制。
+- **移动端** 支持在局域网内扫码配对，将订阅或 AI 配置传至 Papery。
+- **本地助手** 已连接的 MCP 客户端可刷新已有订阅，并按审批设置批量管理订阅。
+
+---
+
+This patch improves scrolling and reading. We recommend it for all users.
+
+- **Article list** Thumbnails load more smoothly, and the list follows the selection as you hold an arrow key across pages.
+- **Reader** Open the first article and jump through long articles faster. WeChat emoji now appear inline with the surrounding text.
+- **Feeds** Choose an account when importing OPML or drag feeds between accounts to copy them.
+- **Mobile** Pair with Papery over the local network using a QR code to transfer subscriptions or AI settings.
+- **Local assistants** Connected MCP clients can refresh existing feeds and manage feeds in batches under your approval settings.
+
 ## v1.5.3-beta.2 · Build 49 · 2026-11-11
 
 本次 Beta 优化 MCP 工具：外部助手可以拉取已有订阅的最新文章，无需再次批准。欢迎 Beta 通道用户测试，稳定版仍为 v1.5.2。

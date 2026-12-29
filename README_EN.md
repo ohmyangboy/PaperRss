@@ -13,7 +13,7 @@
 [![License](https://img.shields.io/badge/license-GPLv3-c92a2a?style=flat-square)](LICENSE)
 [![Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdownload.1leaf.cc%2Fdownload-stats.json&query=%24.downloads&label=downloads&color=brightgreen)](https://github.com/ohmyangboy/PaperRss/releases)
 
-  [Website](https://ohmyangboy.github.io/PaperRss/) · [Stable v1.5.2](https://github.com/ohmyangboy/PaperRss/releases/latest) · [Feedback](https://github.com/ohmyangboy/PaperRss/issues)
+  [Website](https://ohmyangboy.github.io/PaperRss/) · [Stable v1.5.3](https://github.com/ohmyangboy/PaperRss/releases/latest) · [Feedback](https://github.com/ohmyangboy/PaperRss/issues)
 
 </div>
 
@@ -82,7 +82,7 @@ On first launch after upgrading, the former single AI configuration is bound to 
 
 ## Download and Installation
 
-**Stable v1.5.2 (Build 47)** is recommended for all users. It improves article loading, feed switching and keyboard reading, and fixes image previews and local assistant connections. See the [changelog](CHANGELOG.md).
+**Stable v1.5.3 (Build 50)** improves scrolling and long-form reading, fixes inline WeChat emoji and lets you copy feeds between accounts. See the [changelog](CHANGELOG.md).
 
 **[Beta v1.5.3-beta.2 (Build 49)](https://github.com/ohmyangboy/PaperRss/releases/tag/v1.5.3-beta.2)** improves the MCP tools so an assistant can refresh subscribed feeds.
 
