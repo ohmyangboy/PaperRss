@@ -86,6 +86,10 @@ final class TimelinePresentationMemory: ObservableObject {
     var viewportFrame: CGRect = .zero
     private var listVisibilityTask: Task<Void, Never>?
     private var listVisibilityGeneration: UInt64 = 0
+    #if os(macOS)
+    private var readerPrefetchIDs: [String] = []
+    private var readerPrefetchTask: Task<Void, Never>?
+    #endif
     private var navigationScope: TimelineScope?
     private var navigationUnreadOnly = false
     private var navigationRevision: UInt64 = 0
@@ -140,7 +144,26 @@ final class TimelinePresentationMemory: ObservableObject {
         listVisibilityTask?.cancel()
         listVisibilityGeneration &+= 1
         listVisibilityTask = nil
+        #if os(macOS)
+        readerPrefetchTask?.cancel()
+        readerPrefetchTask = nil
+        readerPrefetchIDs = []
+        #endif
     }
+    #if os(macOS)
+    /// 视口变化只更新预取任务，不要求整个列表重新布局。切换范围时随可见性任务一起取消。
+    func scheduleReaderPrefetch(_ ids: [String], prepare: @escaping @MainActor ([String]) async -> Void) {
+        guard !isSwitching, ids != readerPrefetchIDs else { return }
+        readerPrefetchTask?.cancel()
+        readerPrefetchIDs = ids
+        guard !ids.isEmpty else { return }
+        readerPrefetchTask = Task(priority: .utility) {
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            guard !Task.isCancelled else { return }
+            await prepare(ids)
+        }
+    }
+    #endif
     func setNavigationPage(scope: TimelineScope, unreadOnly: Bool, revision: UInt64, ids: [String]) {
         // Read/star changes can alter filtered membership without publishing a
         // timeline revision. Keep those scopes on the authoritative SQL path.

@@ -4,6 +4,24 @@ import Foundation
 
 final class ReaderDocumentRendererTests: XCTestCase {
 
+    func testNavigationIdentityIsEscapedAndIndependentOfRenderSignature() {
+        let article = PreparedArticle(text: "hello", html: "<p>hello</p>", imageURLs: [], baseURL: nil, source: .feed)
+        let identity = #"feed&"<index>'"#
+        let first = ReaderDocumentRenderer.renderDocument(article: article, documentIdentity: identity, loadGeneration: 3)
+        let second = ReaderDocumentRenderer.renderDocument(article: article, documentIdentity: identity, loadGeneration: 4)
+        let plain = ReaderDocumentRenderer.renderDocument(article: article, documentIdentity: identity)
+        XCTAssertTrue(first.html.contains(#"<meta name="paper-rss-load-generation" content="3">"#))
+        XCTAssertTrue(first.html.contains(#"<meta name="paper-rss-document-identity" content="feed&amp;&quot;&lt;index&gt;&#39;">"#))
+        XCTAssertTrue(second.html.contains(#"<meta name="paper-rss-load-generation" content="4">"#))
+        XCTAssertEqual(first.renderSignature, second.renderSignature)
+        XCTAssertFalse(plain.html.contains("paper-rss-document-identity"))
+        XCTAssertFalse(plain.html.contains("paper-rss-load-generation"))
+        let combining = ReaderDocumentRenderer.renderDocument(
+            article: article, documentIdentity: "entry\"\u{301}id", loadGeneration: 5
+        )
+        XCTAssertTrue(combining.html.contains("content=\"entry&quot;\u{301}id\""))
+    }
+
     func testCachedParagraphHTMLIsReusedUntilDynamicTranslationsArePresent() {
         let prepared = PreparedArticle(
             text: "正文", html: "<p>正文</p>", imageURLs: [], baseURL: nil, source: .feed,

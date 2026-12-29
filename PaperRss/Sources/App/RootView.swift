@@ -258,6 +258,9 @@ struct RootView: View {
     // List's synthesized Hashable selection after the first click. A stable ID
     // makes selection, focus, and the visible detail all describe the same item.
     @State private var selectedEntryID: String?
+    #if os(macOS)
+    @State private var readerWebViewPreloader = ReaderWebViewPreloader()
+    #endif
     // 两类未读过滤状态跨启动保留，且彼此独立、互不联动：
     // - 订阅过滤（侧栏隐藏无未读的订阅）按账号/文件夹分组记忆；
     // - 文章过滤（列表"仅显示未读"）按当前范围（Feed/文件夹/账号/多选）各自记忆。
@@ -388,7 +391,13 @@ struct RootView: View {
             .sheet(isPresented: $showsImporter) {
                 OPMLImportSheet(store: store)
             }
-            .fileExporter(isPresented: $showsExporter, document: OPMLExportDocument(data: store.exportOPML()), contentType: .xml, defaultFilename: "PaperRss-Subscriptions") { _ in }
+            // 导出需要读取全账号的订阅、分组并拼装 XML。普通切文不应触发这些同步操作。
+            .fileExporter(
+                isPresented: $showsExporter,
+                document: showsExporter ? OPMLExportDocument(data: store.exportOPML()) : nil,
+                contentType: .xml,
+                defaultFilename: "PaperRss-Subscriptions"
+            ) { _ in }
             .alert("PaperRss", isPresented: Binding(get: { store.lastError != nil }, set: { if !$0 { store.dismissError() } })) {
                 Button(I18N.localized("好"), role: .cancel) { store.dismissError() }
             } message: { Text(store.lastError ?? "") }
@@ -410,12 +419,8 @@ struct RootView: View {
                 .disabled(showsSettings)
                 .allowsHitTesting(!showsSettings)
                 .accessibilityHidden(showsSettings)
-            SettingsView(store: store, attention: attention, updateCoordinator: updateCoordinator,
-                         editor: settingsEditor, isActive: showsSettings, onReturn: { showsSettings = false })
-                .opacity(showsSettings ? 1 : 0)
-                .disabled(!showsSettings)
-                .allowsHitTesting(showsSettings)
-                .accessibilityHidden(!showsSettings)
+            WindowSettingsLayer(store: store, attention: attention, updateCoordinator: updateCoordinator,
+                                editor: settingsEditor, isPresented: $showsSettings)
         }
         .focusedSceneValue(\.openPaperSettings, { showsSettings.toggle() })
         .background(SettingsWindowRoute(open: { showsSettings.toggle() }))
@@ -451,6 +456,10 @@ struct RootView: View {
             isReaderActive: !showsSettings,
             sidebar: SidebarView(
                 store: store,
+                inputs: SidebarInputs(
+                    store: store, selection: selection, selectedFeedIDs: selectedFeedIDs,
+                    unreadGroups: unreadFilteredGroups, timelineStyle: timelineStyle
+                ),
                 appearanceMode: appearanceMode,
                 selection: sidebarSelection,
                 agentFeedToReveal: agentFeedToReveal,
@@ -471,6 +480,7 @@ struct RootView: View {
                 onDeleteSelection: { selectedEntryID = nil },
                 updateCoordinator: updateCoordinator
             )
+            .equatable()
             .ignoresSafeArea(),
             // 注意:内容列不能 .ignoresSafeArea()——否则 safeAreaInset 的 header
             // 会顶到窗口最上方,落在 unified NSToolbar 的不可交互条带内,
@@ -917,7 +927,7 @@ struct RootView: View {
         )?.id
     }
 
-    /// 选中稳定后预取相邻文章，使 Space/nn/bb 切换始终命中内存缓存。
+    /// 选中稳定后预取相邻文章，提高 Space/nn/bb 切换的内存命中率。
     private func scheduleNeighborPrefetch(from entryID: String) {
         guard timelineAllowsInteraction else { return }
         let scope = currentTimelineScope
@@ -1283,10 +1293,22 @@ struct RootView: View {
                     isZenMode: isZenMode,
                     onToggleZenMode: { withAnimation { isZenMode.toggle() } }
                 )
+                #if os(macOS)
+                .environment(\.readerWebViewPreloader, readerWebViewPreloader)
+                // 用户可能在列表刚出现时就选中第一篇。让 WebKit 与本地正文同时准备。
+                .task { readerWebViewPreloader.warmUp() }
+                #endif
                 .environment(\.colorScheme, appearanceColorScheme)
                 .ignoresSafeArea()
             } else {
                 emptyDetailPlaceholder
+                    #if os(macOS)
+                    .task(id: !store.feeds.isEmpty) {
+                        // 空白页与首屏列表并行准备，首次选择不必再等 WebKit 启动。
+                        guard !Task.isCancelled, !store.feeds.isEmpty, selectedEntryID == nil else { return }
+                        readerWebViewPreloader.warmUp()
+                    }
+                    #endif
             }
 
             toastOverlay
@@ -1385,11 +1407,101 @@ private struct FolderDeleteTarget: Identifiable, Equatable {
     let isRemote: Bool
 }
 
+// List 在收集行标识时也会求值 contextMenu 的内容。把实际菜单留给 SwiftUI 在需要时展开，
+// 避免每次切文都为每一个订阅重建所有文件夹、翻译选项和本地化文案。
+private struct DeferredMenuItems<Items: View>: View {
+    let items: () -> Items
+    var body: some View { items() }
+}
+
+private extension View {
+    func deferredContextMenu<Items: View>(@ViewBuilder _ items: @escaping () -> Items) -> some View {
+        contextMenu { DeferredMenuItems(items: items) }
+    }
+}
+
+#if os(macOS)
+/// 设置页按需挂载一次，返回阅读后保留滚动和编辑状态。把返回动作留在这里，
+/// 避免选中文章时 RootView 重新生成闭包，让隐藏的设置页也跟着刷新。
+private struct WindowSettingsLayer: View {
+    let store: AppStore
+    let attention: MacSystemAttentionController
+    let updateCoordinator: UpdateCoordinator
+    let editor: AISettingsEditingSession
+    @Binding var isPresented: Bool
+    @State private var hasOpened = false
+
+    var body: some View {
+        if isPresented || hasOpened {
+            SettingsView(store: store, attention: attention, updateCoordinator: updateCoordinator,
+                         editor: editor, isActive: isPresented, onReturn: { isPresented = false })
+                .opacity(isPresented ? 1 : 0)
+                .disabled(!isPresented)
+                .allowsHitTesting(isPresented)
+                .accessibilityHidden(!isPresented)
+                .onAppear { hasOpened = true }
+        }
+    }
+}
+
+/// RootView 已观察 AppStore。只让侧栏随它使用的数据变化，避免切文时重复计算整个订阅树。
+/// 数组和字典保留写时复制的快照，不能用同一可变 store 的当前值与自身比较。
+struct SidebarInputs: Equatable {
+    let storeID: ObjectIdentifier
+    let selection: SidebarSelection?
+    let selectedFeedIDs: Set<UUID>
+    let unreadGroups: Set<SidebarSelection>
+    let timelineStyle: TimelineViewStyle
+    let accounts: [AccountRecord]
+    let hasFeeds: Bool
+    let feeds: [String: [Feed]]
+    let folders: [String: [String]]
+    let counts: SidebarCounts
+    let progress: [String: AccountRefreshProgress]
+    let importing: Set<String>
+    let reloading: Set<UUID>
+    let appearance: ReaderAppearance
+    let language: AppLanguage
+
+    @MainActor
+    init(store: AppStore, selection: SidebarSelection?, selectedFeedIDs: Set<UUID>,
+         unreadGroups: Set<SidebarSelection>, timelineStyle: TimelineViewStyle) {
+        storeID = ObjectIdentifier(store)
+        self.selection = selection
+        self.selectedFeedIDs = selectedFeedIDs
+        self.unreadGroups = unreadGroups
+        self.timelineStyle = timelineStyle
+        accounts = store.accounts
+        hasFeeds = !store.feeds.isEmpty
+        feeds = store.feedsByAccount
+        folders = store.foldersByAccount
+        counts = store.sidebarCounts
+        progress = store.accountRefreshProgress
+        importing = store.importingAccountIDs
+        reloading = store.reloadingFeedIDs
+        appearance = store.readerAppearance
+        language = store.appLanguage
+    }
+}
+
+extension SidebarView: Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.inputs == rhs.inputs && lhs.appearanceMode == rhs.appearanceMode &&
+        lhs.agentFeedToReveal == rhs.agentFeedToReveal && lhs.articleFilteredScopes == rhs.articleFilteredScopes
+    }
+}
+#endif
+
 private struct SidebarView: View {
+    #if os(macOS)
+    let store: AppStore
+    let inputs: SidebarInputs
+    #else
     @ObservedObject var store: AppStore
+    #endif
     let appearanceMode: ReaderAppearanceMode
     @Binding var selection: SidebarSelection?
-    var agentFeedToReveal: UUID? = nil
+    let agentFeedToReveal: UUID?
     @Binding var unreadFilteredGroups: Set<SidebarSelection>
     @Binding var selectedFeedIDs: Set<UUID>
     @Binding var showsAddFeed: Bool
@@ -1404,7 +1516,7 @@ private struct SidebarView: View {
     /// 右键菜单"按行清除过滤"入口：实际副作用由根视图持有，侧栏只负责
     /// 呈现菜单项与按子树计算的禁用态。`articleFilteredScopes` 只读，用于判断
     /// 当前行子树内是否有可清除的文章过滤。
-    var articleFilteredScopes: Set<SidebarSelection>
+    let articleFilteredScopes: Set<SidebarSelection>
     var onClearFeedFilters: (SidebarSelection) -> Void
     var onClearArticleFilters: (SidebarSelection) -> Void
     /// Invoked after any destructive sidebar action (delete feed/folder).
@@ -1935,7 +2047,7 @@ private struct SidebarView: View {
                 if targeted { targetedAccountIDs.insert(accountID) }
                 else { targetedAccountIDs.remove(accountID) }
             }
-            .contextMenu {
+            .deferredContextMenu {
                 Button {
                     initialFeedDestination = FeedTargetDestination(accountID: accountID, folder: nil)
                     showsAddFeed = true
@@ -1976,7 +2088,7 @@ private struct SidebarView: View {
                     selection = .folder(accountID: accountID, folderName: folder)
                 }
             }
-            .contextMenu {
+            .deferredContextMenu {
                 Button {
                     initialFeedDestination = FeedTargetDestination(accountID: accountID, folder: folder)
                     showsAddFeed = true
@@ -2023,7 +2135,7 @@ private struct SidebarView: View {
             .equatable()
             .padding(.leading, inFolder ? -12 : 0)
             .tag(SidebarSelection.feed(feed.id))
-            .contextMenu {
+            .deferredContextMenu {
                 if selectedFeedIDs.contains(feed.id) && selectedFeedIDs.count > 1 {
                     Button {
                         let unreadIDs = store.entryListItems(feedIDs: selectedFeedIDs).filter { !$0.isRead }.map { $0.id }
@@ -2198,7 +2310,7 @@ private struct SidebarView: View {
                 selection = .folder(accountID: accountID, folderName: folder)
             }
         }
-            .contextMenu {
+            .deferredContextMenu {
                 Button {
                     initialFeedDestination = FeedTargetDestination(accountID: accountID, folder: folder)
                     showsAddFeed = true
@@ -2274,7 +2386,7 @@ private struct SidebarView: View {
                 )
                 .shadow(color: .black.opacity(0.15), radius: 4, x: 0, y: 2)
             }
-            .contextMenu {
+            .deferredContextMenu {
                 if selectedFeedIDs.contains(feed.id) && selectedFeedIDs.count > 1 {
                     Button {
                         let unreadIDs = store.entryListItems(feedIDs: selectedFeedIDs).filter { !$0.isRead }.map { $0.id }
@@ -2867,6 +2979,7 @@ struct EntryListView: View {
     }
 
     private func loadInitialPage(for request: InitialPageRequest) async {
+        let isFirstPage = presentation.displayedContext == nil
         nextPageTask?.cancel()
         nextPageTask = nil
         currentPagesReloadTask?.cancel()
@@ -2907,6 +3020,12 @@ struct EntryListView: View {
             loadPageForSelectedEntryIfNeeded(selectedEntryID)
         }
         SidebarSwitchTrace.finish()
+        #if os(macOS)
+        // 首次进入列表只提前准备第一行。其他文章仍以实际视口和停留时间为准。
+        if isFirstPage, viewStyle == .list, selectedEntryID == nil, let first = loadedEntries.first {
+            await store.prefetchReaderArticles(entryIDs: [first.id])
+        }
+        #endif
     }
 
     private func loadNextPage() {
@@ -3070,6 +3189,9 @@ struct EntryListView: View {
                 guard allowsInteraction, let newID, newID != selectedEntryID,
                       loadedEntryIndexes[newID] != nil else { return }
                 ArticleSwitchTrace.begin(newID)
+                #if os(macOS)
+                store.beginReaderSelection(newID)
+                #endif
 
                 // 在未读浏览会话中，累积保留所有在当前会话中被阅读过的条目
                 if timelineScope == .unread || unreadOnly {
@@ -3105,7 +3227,7 @@ struct EntryListView: View {
                 )
             )
             .background(rowFrame(entry.id))
-            .contextMenu { if allowsInteraction { entryContextMenu(entry) } }
+            .deferredContextMenu { if allowsInteraction { entryContextMenu(entry) } }
     }
 
     @ViewBuilder
@@ -3172,7 +3294,6 @@ struct EntryListView: View {
     /// 只有真实进入视口的行才启动缩略图，并据此决定何时加载下一页。
     /// 标题翻译复用同一可见范围；额外预取视口下方 260pt。
     private func reportVisibleRows(frames: [String: CGRect], viewport: CGRect) -> (String?, Int?) {
-        guard !frames.isEmpty else { return (nil, nil) }
         let prefetchViewport = CGRect(
             x: viewport.minX,
             y: viewport.minY,
@@ -3204,8 +3325,17 @@ struct EntryListView: View {
             })
             if imageIDs != visibleImageIDs { visibleImageIDs = imageIDs }
         }
-        guard !visibleIndexes.isEmpty else { return (firstVisible?.id, lastVisibleIndex) }
         visibleIndexes.sort()
+        #if os(macOS)
+        // 正文预取仅覆盖真正可见的前几行，不跟随标题翻译的屏外预取区域。
+        let readerIDs = visibleIndexes.lazy.map { loadedEntries[$0].id }
+            .filter { frames[$0]?.intersects(viewport) == true }.prefix(AppStore.readerPrefetchLimit)
+        presentation.scheduleReaderPrefetch(Array(readerIDs)) { [weak store, selection = $selectedEntryID] ids in
+            let currentID = selection.wrappedValue
+            await store?.prefetchReaderArticles(entryIDs: ids.filter { $0 != currentID })
+        }
+        #endif
+        guard !visibleIndexes.isEmpty else { return (firstVisible?.id, lastVisibleIndex) }
         let candidates = visibleIndexes
             .map { loadedEntries[$0] }
             .map {
@@ -3240,7 +3370,7 @@ struct EntryListView: View {
             // Magazine tracks one frame per bounded page, not every story.
             if viewStyle != .magazine { rowFrame(entry.id) }
         }
-        .contextMenu { if allowsInteraction { entryContextMenu(entry) } }
+        .deferredContextMenu { if allowsInteraction { entryContextMenu(entry) } }
         .onAppear { if viewStyle != .magazine && entry.id == loadedEntries.last?.id { loadNextPage() } }
     }
 
@@ -3389,6 +3519,9 @@ struct EntryListView: View {
                 }
                 presentation.finishRestoration()
             }
+            #if os(macOS)
+            .onDisappear { presentation.cancelListVisibilityUpdate() }
+            #endif
             .task(id: previewPreparationID) {
                 guard allowsInteraction, showsImages, previewPreparedCount < loadedEntries.count else { return }
                 let end = loadedEntries.count

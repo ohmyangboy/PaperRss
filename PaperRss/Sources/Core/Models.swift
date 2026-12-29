@@ -720,11 +720,19 @@ public extension String {
         // whenever publishers minified their HTML.
         value = value.replacingOccurrences(of: "(?is)</(p|div|h[1-6]|li|blockquote|pre|figcaption|dt|dd)>", with: newline + newline, options: .regularExpression)
         value = value.replacingOccurrences(of: "(?is)<[^>]+>", with: " ", options: .regularExpression)
-        value = value.replacingOccurrences(of: "&nbsp;", with: " ")
-        value = value.replacingOccurrences(of: "&amp;", with: "&")
-        value = value.replacingOccurrences(of: "&lt;", with: "<")
-        value = value.replacingOccurrences(of: "&gt;", with: ">")
-        value = value.replacingOccurrences(of: "&quot;", with: "\\\"")
+        return value.normalizingExtractedText
+    }
+
+    internal var normalizingExtractedText: String {
+        var value = self
+        let newline = "\n"
+        if value.utf8.contains(UInt8(ascii: "&")) {
+            value = value.replacingOccurrences(of: "&nbsp;", with: " ")
+            value = value.replacingOccurrences(of: "&amp;", with: "&")
+            value = value.replacingOccurrences(of: "&lt;", with: "<")
+            value = value.replacingOccurrences(of: "&gt;", with: ">")
+            value = value.replacingOccurrences(of: "&quot;", with: "\\\"")
+        }
         value = value.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
         value = value.replacingOccurrences(of: "\\s+([,.;:!?])", with: "$1", options: .regularExpression)
         value = value.replacingOccurrences(of: "[ \\t]*\\n[ \\t]*", with: newline, options: .regularExpression)

@@ -628,41 +628,42 @@ public enum ArticleMarkupNormalizer: Sendable {
 
     // MARK: - Format Detection Helpers
 
+    private static let escapedTag = try! NSRegularExpression(pattern: "(?i)&lt;\\s*/?\\s*(?:p|div|article|section|h[1-6]|ul|ol|li|blockquote|table|pre|code|img|a|span|figure|figcaption|header|footer|nav|main|video|audio|picture|source|br|hr)\\b")
+    private static let htmlTag = try! NSRegularExpression(pattern: "(?is)</?(?:p|div|article|section|h[1-6]|ul|ol|li|blockquote|table|pre|code|kbd|figure|figcaption|aside|header|footer|nav|main|a|img|span|strong|b|em|i|u|s|del|mark|small|sub|sup|video|audio|picture|source|br|hr)\\b[^>]*>")
+
     private static func isEscapedHTML(_ text: String) -> Bool {
-        let pattern = "(?i)&lt;\\s*/?\\s*(?:p|div|article|section|h[1-6]|ul|ol|li|blockquote|table|pre|code|img|a|span|figure|figcaption|header|footer|nav|main|video|audio|picture|source|br|hr)\\b"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
-        let range = NSRange(text.startIndex..., in: text)
-        let matches = regex.matches(in: text, range: range)
-        return matches.count >= 1
+        text.utf8.contains(UInt8(ascii: "&")) &&
+            escapedTag.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     private static func containsHTMLStructure(_ text: String) -> Bool {
-        let blockPattern = "(?is)</?(?:p|div|article|section|h[1-6]|ul|ol|li|blockquote|table|pre|code|kbd|figure|figcaption|aside|header|footer|nav|main|a|img|span|strong|b|em|i|u|s|del|mark|small|sub|sup|video|audio|picture|source|br|hr)\\b[^>]*>"
-        guard let regex = try? NSRegularExpression(pattern: blockPattern) else { return false }
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.firstMatch(in: text, range: range) != nil
+        htmlTag.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
-    private static func containsMarkdownStructure(_ text: String) -> Bool {
-        let patterns = [
-            "(?m)^\\s*#{1,6}\\s+\\S+",                                // 标题 # Heading
-            "(?m)^\\s*(?:\\*|-|\\+|\\d+\\.)\\s+\\S+",                // 列表项
-            "(?m)^\\s*>\\s+\\S+",                                    // 引用块
-            "(?m)^\\s*(?:```|~~~)",                                  // Fenced code block
-            "(?m)^\\s*(?:---|_{3,}|\\*{3,})\\s*$",                   // 分割线
-            "(?m)^\\|?(?:\\s*:?-+:?\\s*\\|)+\\s*$",                  // GFM 表格分隔行
-            "!?\\[[^\\]\\r\\n]+\\]\\([^\\)\\r\\n]+\\)",              // 链接与图片 [text](url)
-            "!\\[\\[[^\\]\\r\\n]+\\]\\]",                            // Obsidian wiki 图片嵌入 ![[name|40|left]]
-            "(?<!\\\\)\\*\\*[^*\\r\\n]+?\\*\\*",                     // **粗体**
-            "(?<!\\\\)~~[^~\\r\\n]+?~~",                             // ~~删除线~~
-            "(?<![\\\\*\\w])\\*[^*\\r\\n\\s]+?\\*(?![*\\w])",        // *斜体强调*
-            "(?<!\\\\)`+[^`\\r\\n]+`+"                               // `内联代码`
-        ]
+    // 行首语法与行内语法分开编译。没有行内定界符的 HTML 只检查每行开头。
+    private static let blockMarkdown = try! NSRegularExpression(pattern: [
+        "(?m)^\\s*#{1,6}\\s+\\S+",                                // 标题 # Heading
+        "(?m)^\\s*(?:\\*|-|\\+|\\d+\\.)\\s+\\S+",                // 列表项
+        "(?m)^\\s*>\\s+\\S+",                                    // 引用块
+        "(?m)^\\s*(?:```|~~~)",                                  // Fenced code block
+        "(?m)^\\s*(?:---|_{3,}|\\*{3,})\\s*$",                   // 分割线
+        "(?m)^\\|?(?:\\s*:?-+:?\\s*\\|)+\\s*$",                  // GFM 表格分隔行
+    ].joined(separator: "|"))
+    private static let inlineMarkdown = try! NSRegularExpression(pattern: [
+        "!?\\[[^\\]\\r\\n]+\\]\\([^\\)\\r\\n]+\\)",              // 链接与图片 [text](url)
+        "!\\[\\[[^\\]\\r\\n]+\\]\\]",                            // Obsidian wiki 图片嵌入 ![[name|40|left]]
+        "(?<!\\\\)\\*\\*[^*\\r\\n]+?\\*\\*",                     // **粗体**
+        "(?<!\\\\)~~[^~\\r\\n]+?~~",                             // ~~删除线~~
+        "(?<![\\\\*\\w])\\*[^*\\r\\n\\s]+?\\*(?![*\\w])",        // *斜体强调*
+        "(?<!\\\\)`+[^`\\r\\n]+`+"                               // `内联代码`
+    ].joined(separator: "|"))
 
-        let fullPattern = patterns.joined(separator: "|")
-        guard let regex = try? NSRegularExpression(pattern: fullPattern) else { return false }
+    private static func containsMarkdownStructure(_ text: String) -> Bool {
         let range = NSRange(text.startIndex..., in: text)
-        return regex.firstMatch(in: text, range: range) != nil
+        if blockMarkdown.firstMatch(in: text, range: range) != nil { return true }
+        guard text.utf8.contains(UInt8(ascii: "[")) || text.utf8.contains(UInt8(ascii: "*")) ||
+              text.utf8.contains(UInt8(ascii: "~")) || text.utf8.contains(UInt8(ascii: "`")) else { return false }
+        return inlineMarkdown.firstMatch(in: text, range: range) != nil
     }
 
     private static func containsUnescapedMarkdownInText(_ html: String) -> Bool {

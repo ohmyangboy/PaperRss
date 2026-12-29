@@ -23,6 +23,96 @@ final class ArticleFetchPreferenceTests: XCTestCase {
         "<html><body><article><p>" + String(repeating: "Fetched full article with detailed evidence and background. ", count: 40) + "</p></article></body></html>"
     }
 
+    func testEarlySelectionRechecksContentAndDoesNotAffectSkippedEntries() async throws {
+        let (feed, short) = fixture()
+        let loader = MockPageLoader()
+        let other = Entry(id: "skipped", feedID: feed.id, title: "Skipped", url: short.url, contentHTML: fullPage())
+        let subject = AppStore(testDatabase: AppDatabase(feeds: [feed], entries: [short, other],
+            articleCaches: [:], readingStates: [:], artifacts: [], llmConfiguration: .default), pageLoader: loader)
+        subject.beginReaderSelection(short.id)
+        subject.beginReaderSelection(other.id)
+        subject.beginReaderSelection(short.id)
+        var revised = short
+        revised.contentHTML = String(repeating: "<p>同步更新后的文章内容。</p>", count: 100)
+        let result = await subject.prepareInitialArticle(for: revised)
+        XCTAssertTrue(result.prepared.text.contains("同步更新"))
+        XCTAssertEqual(result.prepared.readerParagraphs?.last?.original, "同步更新后的文章内容。")
+        XCTAssertNil(subject.memoizedPreparedArticle(for: other))
+        XCTAssertNil(try subject.localProvider.fetchCache(entryID: other.id))
+        XCTAssertFalse(try XCTUnwrap(subject.localProvider.fetchEntry(id: other.id)).isRead)
+        XCTAssertEqual(loader.requestCount, 0)
+    }
+
+    func testEarlySelectionRespectsFetchPreferenceAndSummaryUpgrade() async throws {
+        let (feed, entry) = fixture()
+        let loader = MockPageLoader()
+        let subject = store(feed, entry, loader: loader)
+        subject.beginReaderSelection(entry.id)
+        subject.setAutomaticallyFetchArticleContent(false)
+        let disabled = await subject.prepareInitialArticle(for: entry)
+        XCTAssertFalse(disabled.needsBackgroundRefresh)
+        subject.setAutomaticallyFetchArticleContent(true)
+        subject.beginReaderSelection(entry.id)
+        let preview = await subject.prepareInitialArticle(for: entry)
+        XCTAssertTrue(preview.needsBackgroundRefresh)
+        XCTAssertNotNil(preview.prepared.annotatedHTML)
+        XCTAssertNil(subject.memoizedPreparedArticle(for: entry))
+        XCTAssertNil(try subject.localProvider.fetchCache(entryID: entry.id))
+        XCTAssertEqual(loader.requestCount, 0)
+    }
+
+    func testVisiblePrefetchIsBoundedReadOnlyAndKeepsSummaryUpgradeAvailable() async throws {
+        let (feed, summary) = fixture()
+        let loader = MockPageLoader()
+        let body = String(repeating: "<p>完整的订阅正文，足够长以验证预取、分段和阅读器内容一致。</p>", count: 30)
+        let entries = (0..<5).map {
+            Entry(id: "prefetch-\($0)", feedID: feed.id, title: "全文", url: summary.url, contentHTML: body)
+        }
+        let subject = AppStore(testDatabase: AppDatabase(feeds: [feed], entries: [summary] + entries,
+            articleCaches: [:], readingStates: [:], artifacts: [], llmConfiguration: .default), pageLoader: loader)
+        await subject.prefetchReaderArticles(entryIDs: [summary.id] + entries.map(\.id))
+        XCTAssertNil(subject.memoizedPreparedArticle(for: summary))
+        for (index, entry) in entries.enumerated() {
+            let memo = subject.memoizedPreparedArticle(for: entry)
+            if index < 3 {
+                XCTAssertNotNil(memo?.annotatedHTML)
+                XCTAssertFalse(try XCTUnwrap(memo?.readerParagraphs).isEmpty)
+                let display = await subject.prepareInitialArticle(for: entry)
+                XCTAssertEqual(display.prepared, memo)
+                XCTAssertFalse(display.needsBackgroundRefresh)
+            } else {
+                XCTAssertNil(memo, "视口预取不能占满整个 LRU")
+            }
+            XCTAssertFalse(try XCTUnwrap(subject.localProvider.fetchEntry(id: entry.id)).isRead)
+            XCTAssertNil(try subject.localProvider.fetchCache(entryID: entry.id))
+        }
+        let initial = await subject.prepareInitialArticle(for: summary)
+        XCTAssertTrue(initial.needsBackgroundRefresh)
+        XCTAssertEqual(loader.requestCount, 0)
+        XCTAssertNil(try subject.localProvider.fetchCache(entryID: summary.id))
+    }
+
+    func testPrefetchDoesNotHideBetterFeedBehindCurrentShorterCache() async throws {
+        let (feed, short) = fixture()
+        var entry = short
+        entry.contentHTML = String(repeating: "<p>完整正文包含新的补充资料、数据来源和分析过程。</p>", count: 50)
+        let earlier = String(repeating: "旧的缓存内容。", count: 35)
+        let cache = ArticleCache(entryID: entry.id, text: earlier, html: "<p>\(earlier)</p>",
+                                 sourceURL: entry.url, isSanitized: true)
+        let loader = MockPageLoader()
+        let subject = store(feed, entry, loader: loader)
+        // testDatabase 经过旧 JSON 迁移，当前版本缓存直接写入隔离库。
+        try subject.localProvider.saveCache(cache)
+        let direct = await ArticlePreparationEngine(pageLoader: loader).prepare(
+            entry: entry, cached: cache, policy: .initialDisplay)
+        await subject.prefetchReaderArticles(entryIDs: [entry.id])
+        let memo = try XCTUnwrap(subject.memoizedPreparedArticle(for: entry))
+        XCTAssertEqual(memo.source, .feed)
+        XCTAssertEqual(memo.text, direct.prepared.text)
+        XCTAssertEqual(try subject.localProvider.fetchCache(entryID: entry.id)?.text, earlier)
+        XCTAssertEqual(loader.requestCount, 0)
+    }
+
     func testPreferenceDefaultsOnAndPersistsInIsolatedDefaults() throws {
         let name = "ArticleFetchPreferenceTests.\(UUID().uuidString)"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: name))

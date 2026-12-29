@@ -59,6 +59,10 @@ final class EntryListScrollingTests: XCTestCase {
         try await checkScrolling(reduceMotion: false, withReader: true)
     }
 
+    func testVisiblePrefetchAndReducedMotionSelectionWithLocalReader() async throws {
+        try await checkScrolling(reduceMotion: true, withReader: true)
+    }
+
     private func checkScrolling(reduceMotion: Bool, withReader: Bool = false) async throws {
         try VisibleWindowTestSupport.requireGUI()
         _ = NSApplication.shared
@@ -130,6 +134,20 @@ final class EntryListScrollingTests: XCTestCase {
         let visible = table.rows(in: table.visibleRect)
         XCTAssertGreaterThan(visible.length, 2, "table viewport: \(table.visibleRect), window: \(window.frame)")
         guard visible.length > 2 else { return }
+        if withReader {
+            // Let the production visibility callback do the work, without a manual prefetch.
+            for _ in 0..<100 where !entries.contains(where: { store.preparedArticleMemoryCache.contains($0.id) }) {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let warmed = entries.indices.filter { store.preparedArticleMemoryCache.contains(entries[$0].id) }
+            XCTAssertFalse(warmed.isEmpty, "The list should prepare local articles before the first selection")
+            XCTAssertLessThanOrEqual(warmed.count, AppStore.readerPrefetchLimit)
+            for index in warmed {
+                XCTAssertTrue(NSLocationInRange(index, visible))
+                XCTAssertFalse(try XCTUnwrap(store.entry(id: entries[index].id)).isRead)
+                XCTAssertNil(try store.localProvider.fetchCache(entryID: entries[index].id))
+            }
+        }
         var edge = NSMaxRange(visible) - 1
         if table.rect(ofRow: edge).maxY > table.visibleRect.maxY { edge -= 1 }
         XCTAssertGreaterThan(edge, 1)

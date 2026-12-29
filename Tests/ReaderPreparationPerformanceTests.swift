@@ -79,6 +79,71 @@ final class ReaderPreparationPerformanceTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(prepared.readerParagraphs).map(\.id), ["title", "p0"])
     }
 
+    func testScoringKeepsOriginalTieOrderAndRejectsLinkHeavyOrQuotedContainers() {
+        let first = "<article><p>先闭合的正文</p></article>"
+        let second = "<article><p>后闭合的正文</p></article>"
+        let tied = ArticleExtractor.content(from: first + second, baseURL: nil)
+        XCTAssertEqual(tied.text, "先闭合的正文")
+
+        let linked = String(repeating: "<p><a href='https://example.test/'>这是链接</a></p>", count: 40)
+        let quoted = String(repeating: "<p>内嵌引用。</p>", count: 80)
+        let body = "<main class='article-body'><p>正文开始。</p><p>正文结尾。</p></main>"
+        let input = "<div class='content'>\(linked)</div>\(body)<div class='rsshub-quote'>\(quoted)</div>"
+        let result = ArticleExtractor.content(from: input, baseURL: nil)
+        XCTAssertTrue(result.text.contains("正文结尾。"))
+        XCTAssertFalse(result.text.contains("这是链接"))
+        XCTAssertFalse(result.text.contains("内嵌引用"))
+    }
+
+    func testLongOuterContainerKeepsAllParagraphsAndPreservesTextNormalization() {
+        let texts = ["标题前言", "首段  带空格 !", "中文 👨‍👩‍👧‍👦 e\u{301}", "a &amp; b", "换行\n文字", "行内 <em>强调</em>。"]
+        let blocks = texts.map { "<p>\($0)</p>" }
+        let nested = String(repeating: "<div class='content'><p>内部段落</p></div>", count: 100)
+        let input = "<article>\(blocks.joined())\(nested)<p>尾段</p></article>"
+        let result = ArticleExtractor.content(from: input, baseURL: nil)
+        let reader = ArticleExtractor.readerContent(in: result.html)
+        XCTAssertEqual(reader.paragraphs.count, 107)
+        XCTAssertEqual(reader.paragraphs.prefix(blocks.count).map(\.original), blocks.map(\.plainText))
+        XCTAssertEqual(reader.paragraphs.last?.original, "尾段")
+        XCTAssertTrue(reader.annotatedHTML.contains(#"data-paper-rss-id="p106""#))
+    }
+
+    func testLargeTextBlocksKeepSanitizationTextAndParagraphIdentity() throws {
+        let texts = ["👨‍👩‍👧‍👦 e\u{301}", "a   b !", "甲\n\n乙", "A &amp; B", "&lt;script&gt;", "  "]
+        let paragraphs = (0..<240).map { "<p>\(texts[$0 % texts.count])</p>" }
+        let nested = paragraphs.map {
+            "<div class=\"content-section\"><div>\($0)</div></div>"
+        }.joined(separator: "\n")
+        for body in [nested, String(repeating: paragraphs.joined(), count: 3)] {
+            let expected = ArticleExtractor.sanitizedHTML(body)
+            let result = ArticleExtractor.content(from: "<article>\(body)</article>", baseURL: nil, readerTitle: " 标题 ")
+            XCTAssertEqual(result.html, expected)
+            XCTAssertEqual(result.text, expected.plainText)
+            XCTAssertTrue(result.imageURLs.isEmpty)
+            let actual = try XCTUnwrap(result.readerBody)
+            let reference = ArticleExtractor.readerContent(in: expected, title: "标题")
+            XCTAssertEqual(actual.paragraphs, reference.paragraphs)
+            XCTAssertEqual(actual.annotatedHTML, reference.annotatedHTML)
+        }
+    }
+
+    func testLargeTextBlocksFallBackForMarkupAndCompetingContainers() {
+        let body = String(repeating: "<p>包含文字和内容的长段落。</p>", count: 300)
+        let rich = body + #"<div class="content" onclick="bad()"><p><a href="/a">链接</a></p><img src="/a.jpg"></div>"#
+        let url = URL(string: "https://example.test/")!
+        let result = ArticleExtractor.content(from: "<article>\(rich)</article>", baseURL: url)
+        XCTAssertEqual(result.html, ArticleExtractor.sanitizedHTML(rich, baseURL: url))
+        XCTAssertFalse(result.html.contains("onclick"))
+        XCTAssertTrue(result.html.contains("https://example.test/a"))
+        XCTAssertEqual(result.imageURLs.count, 1)
+        let inner = "<div class=\"article content post entry\">\(body)</div>"
+        let competing = "<article><p>外层</p>\(inner)</article>"
+        let winner = ArticleExtractor.content(from: competing, baseURL: nil, readerTitle: "测试")
+        XCTAssertNil(winner.readerBody, "Close scores require the general container scorer")
+        XCTAssertEqual(winner.html, ArticleExtractor.sanitizedHTML(inner))
+        XCTAssertFalse(winner.text.contains("外层"))
+    }
+
     func testBalancedContainerScanDoesNotRegressToQuadraticUnicodeOffsets() {
         func sample(_ count: Int) -> String {
             String(repeating: "<div><p>中文段落👨‍👩‍👧‍👦包含背景、过程和结论，保持所有正文。</p></div>", count: count)

@@ -42,6 +42,7 @@ public enum ReaderDocumentRenderer: Sendable {
     public static func renderDocument(
         article: PreparedArticle,
         documentIdentity: String,
+        loadGeneration: Int? = nil,
         translations: [BilingualSegment] = [],
         pendingTranslationIDs: Set<String> = [],
         headerHTML: String = "",
@@ -72,9 +73,13 @@ public enum ReaderDocumentRenderer: Sendable {
             )
         }
 
+        // 与文档一起组装，避免在主线程为插入导航标识再次扫描和复制整篇 HTML。
+        let navigationMetadata = loadGeneration.map { generation in
+            "<meta name=\"paper-rss-load-generation\" content=\"\(generation)\"><meta name=\"paper-rss-document-identity\" content=\"\(htmlAttributeEscaped(documentIdentity))\">"
+        } ?? ""
         let html = """
         <!doctype html>
-        <html\(rootClassName.isEmpty ? "" : " class=\"\(htmlAttributeEscaped(rootClassName))\"")><head>
+        <html\(rootClassName.isEmpty ? "" : " class=\"\(htmlAttributeEscaped(rootClassName))\"")><head>\(navigationMetadata)
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta http-equiv="Content-Security-Policy" content="\(csp)">
@@ -94,14 +99,16 @@ public enum ReaderDocumentRenderer: Sendable {
     private static func htmlAttributeEscaped(_ value: String) -> String {
         var escaped = ""
         escaped.reserveCapacity(value.utf8.count)
-        for character in value {
-            switch character {
+        // A quote followed by a combining mark is one Swift Character, but still
+        // closes an attribute in HTML. Escape the individual scalar.
+        for scalar in value.unicodeScalars {
+            switch scalar {
             case "&": escaped += "&amp;"
             case "\"": escaped += "&quot;"
             case "<": escaped += "&lt;"
             case ">": escaped += "&gt;"
             case "'": escaped += "&#39;"
-            default: escaped.append(character)
+            default: escaped.unicodeScalars.append(scalar)
             }
         }
         return escaped

@@ -5,16 +5,16 @@ import vm from 'node:vm';
 const source=fs.readFileSync(new URL('../PaperRss/Sources/App/ArticleReaderView.swift',import.meta.url),'utf8');
 const script=source.match(/static let observerScript = WKUserScript\(\s*source: """([\s\S]*?)""",\s*injectionTime:/)[1];
 function fixture(offscreenNodes = 0) {
- const frames=[],messages=[],timers=new Map(),listeners=new Map(); let nextTimer=0,boundsReads=0;
+ const frames=[],messages=[],timers=new Map(),listeners=new Map(); let nextTimer=0,boundsReads=0,scans=0,observed=0;
  const node=(id,top)=>({dataset:{paperRssId:id},getBoundingClientRect:()=>{boundsReads++;return {top,bottom:top+200}}});
  const nodes=[node('p0',100),...Array.from({length:offscreenNodes},(_,i)=>node('p'+(i+1),2000+i*300))];
  const window={innerHeight:800,paperRssReaderInteractive:false,addEventListener(name,listener){listeners.set(name,listener)},webkit:{messageHandlers:{paperRssReaderScroll:{postMessage(){}},paperRssVisibleParagraphs:{postMessage(p){messages.push(p)}}}}};
- const document={querySelectorAll:()=>nodes,querySelector:q=>({content:q.includes('load-generation')?'7':'article-A'}),addEventListener(name,listener){listeners.set(name,listener)},documentElement:{scrollTop:0},body:{scrollTop:0}};
- const context=vm.createContext({window,document,requestAnimationFrame:f=>frames.push(f),setTimeout:f=>{timers.set(++nextTimer,f);return nextTimer},clearTimeout:id=>timers.delete(id),IntersectionObserver:class{observe(){}},Map});
+ const document={querySelectorAll:()=>{scans++;return nodes},querySelector:q=>({content:q.includes('load-generation')?'7':'article-A'}),addEventListener(name,listener){listeners.set(name,listener)},documentElement:{scrollTop:0},body:{scrollTop:0}};
+ const context=vm.createContext({window,document,requestAnimationFrame:f=>frames.push(f),setTimeout:f=>{timers.set(++nextTimer,f);return nextTimer},clearTimeout:id=>timers.delete(id),IntersectionObserver:class{observe(){observed++} disconnect(){observed=0}},Map});
  vm.runInContext(script,context);
  const flush=()=>{while(frames.length)frames.shift()()};
  const flushTimers=()=>{const pending=[...timers.values()];timers.clear();pending.forEach(f=>f())};
- return {window,messages,flush,flushTimers,listeners,reads:()=>boundsReads};
+ return {window,messages,flush,flushTimers,listeners,reads:()=>boundsReads,scans:()=>scans,observed:()=>observed};
 }
 test('首屏早于原生就绪时，就绪握手仍能提交当前可见段落',()=>{
  const f=fixture(); f.flush(); assert.equal(f.messages.length,0);
@@ -28,9 +28,26 @@ test('过期文档握手不会启动当前页面的翻译',()=>{
  const f=fixture();f.flush();f.window.paperRssReaderInteractive=true;
  f.window.paperRssRequestVisibleParagraphs(6);f.flush();assert.equal(f.messages.length,0);
 });
-test('两个平台都校验段落快照身份并在就绪时请求首屏快照',()=>{
+test('两个平台都校验段落快照身份，并在双语模式可交互时启用观察',()=>{
  assert.equal((source.match(/identity == loadedDocumentIdentity, identity == parent.entry.id/g)||[]).length,2);
- assert.equal((source.match(/if \(becameInteractive\) window.paperRssRequestVisibleParagraphs/g)||[]).length,2);
+ assert.equal((source.match(/observesParagraphs: parent.isInteractive && parent.isBilingualMode/g)||[]).length,2);
+});
+test('原文不扫描长文，切换双语按需观察，退出释放，再次开启恢复首屏',()=>{
+ const f=fixture(1000); f.window.paperRssReaderInteractive=true;
+ const toggle=enabled=>{f.window.paperRssRequestVisibleParagraphs(7,enabled);f.flush()};
+ toggle(false); f.listeners.get('scroll')(); f.listeners.get('resize')(); f.flush();
+ assert.equal(f.scans(),0); assert.equal(f.reads(),0); assert.equal(f.observed(),0);
+ assert.equal(f.messages.length,0);
+ toggle(true); toggle(true);
+ assert.equal(f.scans(),1); assert.equal(f.observed(),1001); assert.equal(f.messages.length,1);
+ f.window.paperRssRequestVisibleParagraphs(6,false);
+ assert.equal(f.observed(),1001,'旧页不能停止新页观察');
+ toggle(false);
+ const before=f.reads(); f.listeners.get('paperRssLayoutRefresh')(); f.flush();
+ assert.equal(f.observed(),0); assert.equal(f.reads(),before);
+ assert.equal(f.window.paperRssVisibleTranslationNodes.length,0);
+ toggle(true); assert.equal(f.messages.length,2);
+ assert.deepEqual(Array.from(f.messages[1].paragraphIDs),['p0']);
 });
 test('首屏握手后布局刷新只测量预加载范围，不重复扫描长文',()=>{
  const f=fixture(1000);f.window.paperRssReaderInteractive=true;

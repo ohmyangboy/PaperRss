@@ -31,7 +31,8 @@ final class AppNavigationModel: ObservableObject {
     }
 
     func didSelectArticle(_ articleID: String?) {
-        if articleID != agentOpenedArticleID { agentOpenedArticleID = nil }
+        guard let agentOpenedArticleID, agentOpenedArticleID != articleID else { return }
+        self.agentOpenedArticleID = nil
     }
 
     func openUnread() {

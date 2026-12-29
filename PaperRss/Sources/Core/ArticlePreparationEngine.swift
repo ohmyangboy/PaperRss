@@ -26,6 +26,12 @@ public struct ArticlePreparationResult: Sendable {
     /// 这次产物可以先显示，但不能据此跳过后续的网页升级。
     public let needsBackgroundRefresh: Bool
 
+    func indexedForReader(title: String) -> Self {
+        Self(prepared: prepared.preparedForReader(title: title), updatedCache: updatedCache,
+             cacheState: cacheState, didRefreshCache: didRefreshCache,
+             isProvisionalLocal: isProvisionalLocal, needsBackgroundRefresh: needsBackgroundRefresh)
+    }
+
     init(
         prepared: PreparedArticle,
         updatedCache: ArticleCache?,
@@ -93,30 +99,9 @@ public final class ArticlePreparationEngine: Sendable {
             )
         }
 
-        // 相邻文章预取严格保持本地：旧缓存可作为离线兜底展示，但不得升级、
-        // 回写或触发网页请求，也不能被上层写入 PreparedArticleMemoryCache。
-        if policy == .localOnly {
-            if let cacheCandidate {
-                return ArticlePreparationResult(
-                    prepared: cacheCandidate.toPreparedArticle(),
-                    updatedCache: nil,
-                    cacheState: cacheNeedsRefresh ? .staleFallback : .current,
-                    isProvisionalLocal: entry.url != nil && !cacheCandidate.quality.isUsableCache
-                )
-            }
-            if let feedCandidate {
-                return ArticlePreparationResult(
-                    prepared: feedCandidate.toPreparedArticle(),
-                    updatedCache: nil,
-                    cacheState: .current,
-                    isProvisionalLocal: entry.url != nil && !feedCandidate.quality.isStrong
-                )
-            }
-            return ArticlePreparationResult(
-                prepared: makeFallbackArticle(for: entry),
-                updatedCache: nil,
-                cacheState: .current
-            )
+        // 预取与首次打开必须选中同一份正文。旧缓存仍可离线兜底，但预取不能升级或写盘。
+        if policy == .localOnly, cacheNeedsRefresh {
+            return staleFallback(bestLocal: pickBestLocal(feedCandidate, cacheCandidate), entry: entry)
         }
 
         // 旧 revision 或公式定界符内夹入 HTML 的缓存不能继续命中高质量快路。
@@ -211,30 +196,30 @@ public final class ArticlePreparationEngine: Sendable {
            cacheCandidate.quality.isUsableCache,
            !isStrongFeedSignificantlyBetter(feedCandidate, than: cacheCandidate) {
             let prepared = cacheCandidate.toPreparedArticle()
-            let cacheUpdate = computeCacheUpdate(existing: cached, prepared: prepared, entryID: entry.id)
+            let cacheUpdate = policy == .localOnly ? nil : computeCacheUpdate(existing: cached, prepared: prepared, entryID: entry.id)
             return ArticlePreparationResult(prepared: prepared, updatedCache: cacheUpdate, cacheState: .current)
         }
 
         // 4. 强 Feed 候选直接采用，0 网页请求。
         if let feedCandidate, feedCandidate.quality.isStrong {
             let prepared = feedCandidate.toPreparedArticle()
-            let cacheUpdate = computeCacheUpdate(existing: cached, prepared: prepared, entryID: entry.id)
+            let cacheUpdate = policy == .localOnly ? nil : computeCacheUpdate(existing: cached, prepared: prepared, entryID: entry.id)
             return ArticlePreparationResult(prepared: prepared, updatedCache: cacheUpdate, cacheState: .current)
         }
 
         // 选取当前最佳本地候选
         let bestLocal = pickBestLocal(feedCandidate, cacheCandidate)
 
-        if policy == .initialDisplay {
+        if policy == .initialDisplay || policy == .localOnly {
             let needsRefresh = entry.url != nil
             let prepared = bestLocal?.toPreparedArticle() ?? makeFallbackArticle(for: entry)
             return ArticlePreparationResult(
                 prepared: prepared,
-                updatedCache: needsRefresh || prepared.source == .fallback
+                updatedCache: policy == .localOnly || needsRefresh || prepared.source == .fallback
                     ? nil : computeCacheUpdate(existing: cached, prepared: prepared, entryID: entry.id),
                 cacheState: .current,
                 isProvisionalLocal: needsRefresh,
-                needsBackgroundRefresh: needsRefresh
+                needsBackgroundRefresh: needsRefresh && policy == .initialDisplay
             )
         }
 
@@ -317,6 +302,7 @@ public final class ArticlePreparationEngine: Sendable {
         let source: ArticleSource
         let quality: ArticleCandidateQuality
         var languageHints: [ArticleLanguageHint] = []
+        var readerBody: (paragraphs: [ReaderParagraph], annotatedHTML: String)?
 
         func toPreparedArticle() -> PreparedArticle {
             // HTML retains code-block boundaries and safe MathML tags. Running
@@ -330,7 +316,9 @@ public final class ArticlePreparationEngine: Sendable {
                 baseURL: baseURL,
                 source: source,
                 features: ArticleFeatures(containsMath: containsMath),
-                languageHints: languageHints
+                languageHints: languageHints,
+                readerParagraphs: readerBody?.paragraphs,
+                annotatedHTML: readerBody?.annotatedHTML
             )
         }
     }
@@ -367,7 +355,7 @@ public final class ArticlePreparationEngine: Sendable {
             return nil
         }
 
-        let content = ArticleExtractor.content(from: rawHTML, baseURL: entry.url)
+        let content = ArticleExtractor.content(from: rawHTML, baseURL: entry.url, readerTitle: entry.title)
         let isSpecial = isTwitterOrSelfContainedFeed(entry: entry, feed: feed)
         let quality = evaluateQuality(text: content.text, html: content.html, imageCount: content.imageURLs.count, isSpecialSelfContained: isSpecial)
 
@@ -378,7 +366,8 @@ public final class ArticlePreparationEngine: Sendable {
             baseURL: entry.url,
             source: .feed,
             quality: quality,
-            languageHints: hints + ArticleLanguageHint.htmlDeclarations(in: rawHTML)
+            languageHints: hints + ArticleLanguageHint.htmlDeclarations(in: rawHTML),
+            readerBody: content.readerBody
         )
     }
 
@@ -456,7 +445,7 @@ public final class ArticlePreparationEngine: Sendable {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let charCount = trimmedText.count
         let blockCount = countSemanticBlocks(in: html)
-        let hasTruncation = isSpecialSelfContained ? false : detectTruncationSignal(in: trimmedText, html: html)
+        let hasTruncation = !isSpecialSelfContained && detectTruncationSignal(in: trimmedText, charCount: charCount, html: html)
 
         return ArticleCandidateQuality(
             charCount: charCount,
@@ -475,43 +464,26 @@ public final class ArticlePreparationEngine: Sendable {
         return max(1, count)
     }
 
-    private func detectTruncationSignal(in text: String, html: String) -> Bool {
+    private static let truncationExpression = try! NSRegularExpression(
+        pattern: "阅读全文|继续阅读|查看全文|展开全文|阅读原文|查看原网页|展开阅读|read more|continue reading|full article|read full article|click to read"
+    )
+
+    private func detectTruncationSignal(in text: String, charCount: Int, html: String) -> Bool {
         // 1. 结尾省略号检测
-        if text.count < 500 {
+        if charCount < 500 {
             if text.hasSuffix("...") || text.hasSuffix("…") || text.hasSuffix("……") {
                 return true
             }
         }
 
         // 2. 通用跳转全文提示词检测
-        let truncationKeywords = [
-            "阅读全文", "继续阅读", "查看全文", "展开全文", "阅读原文", "查看原网页", "展开阅读",
-            "read more", "continue reading", "full article", "read full article", "click to read"
-        ]
         let lower = text.lowercased()
-        for kw in truncationKeywords {
-            if lower.contains(kw) {
-                return true
-            }
+        if Self.truncationExpression.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil {
+            return true
         }
 
         // 3. 极高链接文本占比（正文主要是跳转链接）
-        let linkPattern = "(?is)<a\\b[^>]*>(.*?)</a>"
-        if let regex = try? NSRegularExpression(pattern: linkPattern) {
-            let range = NSRange(html.startIndex..., in: html)
-            let matches = regex.matches(in: html, range: range)
-            var linkTextCount = 0
-            for match in matches {
-                if let r = Range(match.range(at: 1), in: html) {
-                    linkTextCount += String(html[r]).plainText.count
-                }
-            }
-            if text.count > 0 && Double(linkTextCount) / Double(text.count) > 0.5 {
-                return true
-            }
-        }
-
-        return false
+        return charCount > 0 && ArticleExtractor.linkTextCount(in: html) > charCount / 2
     }
 
     private func isSignificantlyBetter(

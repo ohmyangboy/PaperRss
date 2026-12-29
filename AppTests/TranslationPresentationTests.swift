@@ -52,6 +52,27 @@ final class TranslationPresentationTests: XCTestCase, WKNavigationDelegate {
         try await webView.callAsyncJavaScript(script, arguments: arguments, in: nil, contentWorld: .defaultClient)
     }
 
+    func testSelectionOptionsStayStableWithinPageAndReturnOnNavigation() async throws {
+        try await load("<p>Selection fixture</p>")
+        var cache = PaperReaderBridge.SelectionOptionsCache()
+        func script(_ generation: Int, ask: Bool = true) -> String? {
+            cache.scriptIfNeeded(generation: generation, showsExplanation: true, showsAsk: ask, showsTranslation: false)
+        }
+        let first = try XCTUnwrap(script(7))
+        _ = try await run(first)
+        let allowed = try await run("return window.paperRssSelectionOptions.showsAsk;")
+        XCTAssertEqual(allowed as? Bool, true)
+        XCTAssertNil(script(7), "A routine refresh must not dismiss a selection toolbar in use")
+        _ = try await run(try XCTUnwrap(script(7, ask: false)))
+        let updated = try await run("return window.paperRssSelectionOptions.showsAsk;")
+        XCTAssertEqual(updated as? Bool, false)
+        try await load("<p>New page</p>")
+        _ = try await run(try XCTUnwrap(script(8, ask: false)))
+        let restored = try await run("return window.paperRssSelectionOptions.showsAsk;")
+        XCTAssertEqual(restored as? Bool, false)
+        XCTAssertNil(script(8, ask: false))
+    }
+
     private func update(_ id: String = "p0", text: String = "译文", loading: Bool = false) async throws {
         try await synchronize(updates: [["id": id, "text": text, "isLoading": loading]])
     }
