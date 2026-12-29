@@ -9,10 +9,17 @@ struct IPhoneImportSheet: View {
     @ObservedObject var store: AppStore
     var initialAccountID: String?
     @Environment(\.dismiss) private var dismiss
-    @State private var selection: ImportTab = .subscriptions
+    @State private var selection: ImportTab
 
-    private enum ImportTab: Hashable {
-        case subscriptions, aiConfiguration
+    enum ImportTab: String, Identifiable {
+        case subscriptions, readerAccounts, aiConfiguration
+        var id: Self { self }
+    }
+
+    init(store: AppStore, initialAccountID: String? = nil, selection: ImportTab = .subscriptions) {
+        self.store = store
+        self.initialAccountID = initialAccountID
+        _selection = State(initialValue: selection)
     }
 
     var body: some View {
@@ -48,6 +55,7 @@ struct IPhoneImportSheet: View {
 
             Picker(I18N.shared.localized("导入内容", "Import content"), selection: $selection) {
                 Text(I18N.shared.localized("导入订阅", "Subscriptions")).tag(ImportTab.subscriptions)
+                Text(I18N.shared.localized("阅读账户", "Reader accounts")).tag(ImportTab.readerAccounts)
                 Text(I18N.shared.localized("导入 AI 配置", "AI Configuration")).tag(ImportTab.aiConfiguration)
             }
             .pickerStyle(.segmented)
@@ -58,6 +66,8 @@ struct IPhoneImportSheet: View {
                 switch selection {
                 case .subscriptions:
                     SubscriptionTransferContent(store: store, initialAccountID: initialAccountID)
+                case .readerAccounts:
+                    ReaderAccountTransferContent(store: store)
                 case .aiConfiguration:
                     AIConfigurationTransferContent(store: store)
                 }

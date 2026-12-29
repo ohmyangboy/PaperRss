@@ -205,7 +205,7 @@ struct SettingsView: View {
     @FocusState private var isProviderNameFocused: Bool
     @State private var showsCompactProviderDetail = false
     #if os(macOS)
-    @State private var showsIPhoneImport = false
+    @State private var iPhoneImport: IPhoneImportSheet.ImportTab?
     #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -371,8 +371,8 @@ struct SettingsView: View {
             Text(modelDeletionMessage(model))
         }
         #if os(macOS)
-        .sheet(isPresented: $showsIPhoneImport) {
-            IPhoneImportSheet(store: store)
+        .sheet(item: $iPhoneImport) { tab in
+            IPhoneImportSheet(store: store, selection: tab)
         }
         #endif
         .sheet(isPresented: $isShowingAddModelsSheet) {
@@ -635,7 +635,7 @@ struct SettingsView: View {
                         }
                         Spacer()
                         Button(I18N.shared.localized("导入到 Papery", "Import into Papery")) {
-                            showsIPhoneImport = true
+                            iPhoneImport = .subscriptions
                         }
                         .accessibilityIdentifier("settings.mobile.import")
                         .focused($firstContentSection, equals: .mobile)
@@ -795,6 +795,14 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 Spacer()
+                #if os(macOS)
+                Button {
+                    iPhoneImport = .readerAccounts
+                } label: {
+                    Label(I18N.shared.localized("发送到 Papery…", "Send to Papery…"), systemImage: "qrcode")
+                }
+                .accessibilityIdentifier("settings.accounts.sendToPapery")
+                #endif
             }
             .padding(.top, 4)
         }

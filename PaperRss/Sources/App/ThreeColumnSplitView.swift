@@ -380,6 +380,7 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
         let columnFocusState: PaperColumnFocusState
         weak var splitViewController: NSSplitViewController?
         var isReaderActive = true
+        private let articleScroll = ArticleSelectionScroll()
         private var retainedReaderToolbar: NSToolbar?
         private weak var retainedReaderResponder: NSResponder?
         private let settingsToolbar = NSToolbar(identifier: "PaperRssSettingsToolbar")
@@ -387,6 +388,7 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
         func setReaderActive(_ active: Bool) {
             guard isReaderActive != active else { return }
             isReaderActive = active
+            if !active { articleScroll.cancel() }
             guard let window = splitViewController?.view.window else { return }
             applyReaderPresentation(to: window)
         }
@@ -482,7 +484,8 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
             ThreeColumnSplitViewCoordinator.current = self
         }
 
-        deinit {
+        isolated deinit {
+            articleScroll.cancel()
             if ThreeColumnSplitViewCoordinator.current === self {
                 ThreeColumnSplitViewCoordinator.current = nil
             }
@@ -687,7 +690,8 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
                 // 仅在手指物理离开触控板 (event.phase.contains(.ended)) 瞬间，松手即刻返回！
                 if event.type == .scrollWheel {
                     let canSwipeReturn = MainActor.assumeIsolated { () -> Bool in
-                        self.actions.showsTimelineReturn
+                        self.articleScroll.cancelIfInteractingWithList(at: event.locationInWindow)
+                        return self.actions.showsTimelineReturn
                     }
 
                     if canSwipeReturn && event.hasPreciseScrollingDeltas {
@@ -1121,7 +1125,10 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
                       window.attachedSheet == nil,
                       NSApp.modalWindow == nil else { return event }
 
-                let outcome = MainActor.assumeIsolated({ self.columnClickOutcome(at: event.locationInWindow) })
+                let outcome = MainActor.assumeIsolated {
+                    self.articleScroll.cancelIfInteractingWithList(at: event.locationInWindow)
+                    return self.columnClickOutcome(at: event.locationInWindow)
+                }
                 switch outcome {
                 case .activate(let col):
                     DispatchQueue.main.async { [weak self] in
@@ -1173,46 +1180,22 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
             else { return false }
             if !actions.usesVisualTimeline {
                 guard let table = responder as? NSTableView else { return false }
-                return Self.moveArticleSelection(in: table, keyCode: event.keyCode, isRepeat: event.isARepeat,
+                return moveArticleSelection(in: table, keyCode: event.keyCode, isRepeat: event.isARepeat,
                     reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             }
             actions.onTimelineKey(event.keyCode)
             return true
         }
 
-        static func moveArticleSelection(in table: NSTableView, keyCode: UInt16, isRepeat: Bool = false, reduceMotion: Bool) -> Bool {
+        func moveArticleSelection(in table: NSTableView, keyCode: UInt16, isRepeat: Bool = false, reduceMotion: Bool) -> Bool {
             guard keyCode == 125 || keyCode == 126, table.selectedRow >= 0,
-                  let scroll = table.enclosingScrollView else { return false }
+                  table.enclosingScrollView != nil else { return false }
             let step = keyCode == 125 ? 1 : -1
             let row = table.selectedRow + step
             guard (0..<table.numberOfRows).contains(row) else { return true }
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
 
-            // Look one article ahead, as NetNewsWire does for next/previous navigation.
-            let following = min(max(row + step, 0), table.numberOfRows - 1)
-            let visible = scroll.documentVisibleRect
-            let selected = table.rect(ofRow: row)
-            let next = table.rect(ofRow: following)
-            guard !visible.contains(selected) || !visible.intersects(next) else { return true }
-            let clip = scroll.contentView
-            var bounds = clip.bounds
-            bounds.origin.y += floor(next.midY - visible.midY)
-            let destination = clip.constrainBoundsRect(bounds)
-            if reduceMotion {
-                clip.scroll(to: destination.origin)
-                scroll.reflectScrolledClipView(clip)
-            } else if isRepeat {
-                // Keep up with key repeat; a new slow ease-in on every repeat would fall behind.
-                clip.animator().bounds = destination
-            } else {
-                // Give a half-viewport move time to accelerate as well as settle.
-                let distance = abs(destination.origin.y - clip.bounds.origin.y)
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = min(0.46, max(0.24, 0.20 + distance / 2100))
-                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    clip.animator().bounds = destination
-                }
-            }
+            articleScroll.follow(row, in: table, direction: step, repeating: isRepeat, reduceMotion: reduceMotion)
             return true
         }
 

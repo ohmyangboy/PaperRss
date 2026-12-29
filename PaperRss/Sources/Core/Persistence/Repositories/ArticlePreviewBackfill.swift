@@ -20,8 +20,14 @@ public actor ArticlePreviewBackfill {
 
     @discardableResult
     public func prepare(entryIDs: [String]) async throws -> Int {
+        try await prepareBatch(entryIDs: entryIDs).updatedRows
+    }
+
+    /// A completed extraction can repair the revision/hash without changing
+    /// anything in the lightweight timeline projection.
+    func prepareBatch(entryIDs: [String]) async throws -> (updatedRows: Int, imageURLsChanged: Bool) {
         let ids = Array(Set(entryIDs.prefix(100)))
-        guard !ids.isEmpty else { return 0 }
+        guard !ids.isEmpty else { return (0, false) }
         try Task.checkCancellation()
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let snapshots: [Snapshot] = try await database.readAsync { db in
@@ -41,6 +47,8 @@ public actor ArticlePreviewBackfill {
                          previewURL: row["preview_image_url"], previewSource: row["preview_image_source"])
             }
         }
+        try Task.checkCancellation()
+        guard !snapshots.isEmpty else { return (0, false) }
         let results = snapshots.map { snapshot in
             // Preserve an explicit cover across extraction revisions, including
             // when retention has removed the body. Only a verified same-image
@@ -54,6 +62,7 @@ public actor ArticlePreviewBackfill {
         try Task.checkCancellation()
         return try await database.writeAsync { db in
             var changed = 0
+            var imageURLsChanged = false
             for (snapshot, preview) in results {
                 // A refresh may have arrived while we were extracting. Never
                 // overwrite newer metadata, content, or article state.
@@ -66,8 +75,11 @@ public actor ArticlePreviewBackfill {
                                       preview.revision, snapshot.id, snapshot.revision,
                                       snapshot.updatedAt, snapshot.html, snapshot.url])
                 changed += db.changesCount
+                if db.changesCount > 0, snapshot.previewURL != preview.url?.absoluteString {
+                    imageURLsChanged = true
+                }
             }
-            return changed
+            return (changed, imageURLsChanged)
         }
     }
 }

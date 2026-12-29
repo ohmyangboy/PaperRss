@@ -2782,7 +2782,6 @@ struct EntryListView: View {
     @ObservedObject var presentation = TimelinePresentationMemory()
     var onOpenEntry: () -> Void = {}
     @State private var visualSelectionID: String?
-    @State private var visibleImageIDs: Set<String> = []
     @FocusState private var visualHasFocus: Bool
 
     @State private var loadedEntries: [EntryListItem] = []
@@ -2892,7 +2891,6 @@ struct EntryListView: View {
                 loadedEntryIndexes = Dictionary(uniqueKeysWithValues: firstPage.enumerated().map { ($0.element.id, $0.offset) })
                 presentation.setNavigationPage(scope: request.scope, unreadOnly: request.unreadOnly,
                                                revision: inputs.timelineRevision, ids: firstPage.map(\.id))
-                visibleImageIDs.removeAll()
                 hasMore = firstPage.count == pageSize
                 isLoadingPage = false
                 previewPreparedCount = 0
@@ -3085,17 +3083,18 @@ struct EntryListView: View {
     @ViewBuilder
     private func entryRowView(for entry: EntryListItem) -> some View {
         let isSelected = selectedEntryID == entry.id
-        EntryRow(entry: entry, isSelected: isSelected, isFocused: isListFocused,
-                 showsImages: showsImages, loadsThumbnail: visibleImageIDs.contains(entry.id),
+        EntryRow(entry: entry, isSelected: isSelected, isFocused: isSelected && isListFocused,
+                 showsImages: showsImages, imageScope: presentation.listImages,
                  thumbnailStore: store.thumbnailStore,
                  palette: appearancePalette, displayScale: displayScale,
-                 translation: titleTranslator.translations[entry.id], appLanguage: store.appLanguage)
+                 translation: titleTranslator.translations[entry.id], appLanguage: store.appLanguage,
+                 translatesTitles: store.aiSettings.features.automaticallyTranslateTitles)
             .equatable()
             .tag(entry.id)
             .contentShape(Rectangle())
             // 让主题选中卡片与列表边缘、相邻条目保持明确的呼吸空间；
             // 整个 list row 仍是可点击区域，不缩小选择热区。
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .listRowInsets(EntryRow.listInsets)
             .listRowBackground(
                 EntryRowSelectionSurface(
                     entryID: entry.id,
@@ -3104,8 +3103,10 @@ struct EntryListView: View {
                     palette: appearancePalette
                 )
             )
+            #if !os(macOS)
             .background(rowFrame(entry.id))
             .contextMenu { if allowsInteraction { entryContextMenu(entry) } }
+            #endif
     }
 
     @ViewBuilder
@@ -3169,8 +3170,18 @@ struct EntryListView: View {
         }
     }
 
-    /// 只有真实进入视口的行才启动缩略图，并据此决定何时加载下一页。
-    /// 标题翻译复用同一可见范围；额外预取视口下方 260pt。
+    #if os(macOS)
+    private func reportListViewport(_ table: NSTableView, layoutChanged: Bool) {
+        guard let rows = presentation.updateListViewport(
+            in: table, entries: loadedEntries, lookAhead: Self.titleTranslationPrefetchInset,
+            layoutChanged: layoutChanged
+        ) else { return }
+        updatePrefetch(loadedEntries[rows.prefetched])
+        if let last = rows.visible.last, last >= loadedEntries.count - 20 { loadNextPage() }
+    }
+    #endif
+
+    /// Cards and non-AppKit layouts still use SwiftUI frames.
     private func reportVisibleRows(frames: [String: CGRect], viewport: CGRect) -> (String?, Int?) {
         guard !frames.isEmpty else { return (nil, nil) }
         let prefetchViewport = CGRect(
@@ -3197,28 +3208,26 @@ struct EntryListView: View {
                 visibleIndexes.append(index)
             }
         }
+        if !visibleIndexes.isEmpty {
+            updatePrefetch(visibleIndexes.sorted().map { loadedEntries[$0] })
+        }
+        return (firstVisible?.id, lastVisibleIndex)
+    }
+
+    private func updatePrefetch(_ entries: some Collection<EntryListItem>) {
         if viewStyle == .list, showsImages {
-            let imageIDs = Set(visibleIndexes.compactMap { index -> String? in
-                let entry = loadedEntries[index]
+            let imageIDs = Set(entries.compactMap { entry -> String? in
                 return entry.previewImageURL == nil ? nil : entry.id
             })
-            if imageIDs != visibleImageIDs { visibleImageIDs = imageIDs }
+            presentation.listImages.update(imageIDs)
         }
-        guard !visibleIndexes.isEmpty else { return (firstVisible?.id, lastVisibleIndex) }
-        visibleIndexes.sort()
-        let candidates = visibleIndexes
-            .map { loadedEntries[$0] }
-            .map {
-                TitleTranslationCandidate(
-                    entryID: $0.id,
-                    feedID: $0.feedID,
-                    title: $0.title,
-                    // 摘要不显示（与标题冗余）时不翻译。
-                    summary: $0.isSummaryVisible ? $0.summaryPreview : nil
-                )
-            }
+        let candidates = entries.map {
+            TitleTranslationCandidate(
+                entryID: $0.id, feedID: $0.feedID, title: $0.title,
+                summary: $0.isSummaryVisible ? $0.summaryPreview : nil
+            )
+        }
         titleTranslator.updateScope(candidates)
-        return (firstVisible?.id, lastVisibleIndex)
     }
 
     private static let titleTranslationPrefetchInset: CGFloat = 260
@@ -3268,6 +3277,13 @@ struct EntryListView: View {
             #if os(macOS)
             .listStyle(.inset(alternatesRowBackgrounds: false))
             .scrollIndicators(.never, axes: .vertical)
+            // Let List resolve the right-clicked ID on demand. Building a menu
+            // per row eagerly localized every action during scroll and layout.
+            .contextMenu(forSelectionType: String.self) { ids in
+                if allowsInteraction, let id = ids.first, let index = loadedEntryIndexes[id] {
+                    entryContextMenu(loadedEntries[index])
+                }
+            }
             #else
             .listStyle(.inset)
             #endif
@@ -3334,6 +3350,45 @@ struct EntryListView: View {
         }
     }
 
+    private func scrollToSelection(using proxy: ScrollViewProxy) async {
+        let scrollRequest = selectionScrollRequest
+        guard allowsInteraction, !loadedEntries.isEmpty, viewStyle != .magazine else { return }
+        let targetID = selectedEntryID
+        // Wait one display interval for committed rows to join the List.
+        // The generation also survives A → B → A coalescing into one frame.
+        do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+        guard !Task.isCancelled, selectionScrollRequest == scrollRequest,
+              allowsInteraction, selectedEntryID == targetID else { return }
+        let isNewPage = lastScrolledPageGeneration != scrollRequest.pageGeneration
+        lastScrolledPageGeneration = scrollRequest.pageGeneration
+        if let targetID, loadedEntryIndexes[targetID] != nil {
+            // Old viewport geometry cannot decide visibility in a newly
+            // committed feed. Center pending programmatic selections once.
+            if !isNewPage, viewStyle == .list, !presentation.shouldCenterSelection(targetID) { return }
+            ArticleSwitchTrace.mark("scroll requested", entryID: targetID)
+            withAnimation(isNewPage || reduceMotion ? nil : .smooth(duration: 0.22)) {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
+        } else if isNewPage, let firstID = loadedEntries.first?.id {
+            // Clearing the old page previously reset the native offset.
+            // Keep that start-at-top behavior without exposing an empty page.
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(firstID, anchor: .top) }
+        }
+    }
+
+    #if os(macOS)
+    private var scrollHeader: some View {
+        let observesList = viewStyle == .list && allowsInteraction
+        let page = presentation.pageGeneration
+        return TimelineScrollHeader(appearance: store.readerAppearance, appearanceMode: appearanceMode) { table, changed in
+            guard observesList, presentation.isCurrentSwitch(page) else { return }
+            reportListViewport(table, layoutChanged: changed)
+        }
+    }
+    #endif
+
     var body: some View {
         GeometryReader { geometry in
         ScrollViewReader { proxy in
@@ -3357,6 +3412,9 @@ struct EntryListView: View {
             .navigationTitle(displayedSelection.title)
             #endif
             .onPreferenceChange(TimelineRowFrames.self) { frames in
+                #if os(macOS)
+                guard viewStyle == .cards else { return }
+                #endif
                 let viewport = CGRect(x: 0, y: 52, width: geometry.size.width, height: max(0, geometry.size.height - 52))
                 let request = initialPageRequest
                 presentation.scheduleListVisibilityUpdate {
@@ -3401,6 +3459,7 @@ struct EntryListView: View {
             }
             .onChange(of: showsImages) { _, enabled in
                 if enabled { previewPreparedCount = 0 }
+                else { presentation.listImages.update([]) }
                 previewPreparationID = UUID()
             }
             .onChange(of: keyboardRequest) { _, request in
@@ -3432,31 +3491,7 @@ struct EntryListView: View {
                 titleTranslator.refresh()
             }
             .task(id: selectionScrollRequest) {
-                let scrollRequest = selectionScrollRequest
-                guard allowsInteraction, !loadedEntries.isEmpty, viewStyle != .magazine else { return }
-                let targetID = selectedEntryID
-                // Wait one display interval for committed rows to join the List.
-                // The generation also survives A → B → A coalescing into one frame.
-                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
-                guard !Task.isCancelled, selectionScrollRequest == scrollRequest,
-                      allowsInteraction, selectedEntryID == targetID else { return }
-                let isNewPage = lastScrolledPageGeneration != scrollRequest.pageGeneration
-                lastScrolledPageGeneration = scrollRequest.pageGeneration
-                if let targetID, loadedEntryIndexes[targetID] != nil {
-                    // Old viewport geometry cannot decide visibility in a newly
-                    // committed feed. Center pending programmatic selections once.
-                    if !isNewPage, viewStyle == .list, !presentation.shouldCenterSelection(targetID) { return }
-                    ArticleSwitchTrace.mark("scroll requested", entryID: targetID)
-                    withAnimation(isNewPage || reduceMotion ? nil : .smooth(duration: 0.22)) {
-                        proxy.scrollTo(targetID, anchor: .center)
-                    }
-                } else if isNewPage, let firstID = loadedEntries.first?.id {
-                    // Clearing the old page previously reset the native offset.
-                    // Keep that start-at-top behavior without exposing an empty page.
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { proxy.scrollTo(firstID, anchor: .top) }
-                }
+                await scrollToSelection(using: proxy)
             }
             #if os(iOS)
             .toolbar {
@@ -3473,7 +3508,7 @@ struct EntryListView: View {
             #endif
             #if os(macOS)
             .safeAreaInset(edge: .top, spacing: 0) {
-                TimelineScrollHeader(appearance: store.readerAppearance, appearanceMode: appearanceMode)
+                scrollHeader
             }
             #endif
             .overlay {
@@ -3502,12 +3537,13 @@ struct EntryListView: View {
 private struct TimelineScrollHeader: View {
     let appearance: ReaderAppearance
     let appearanceMode: ReaderAppearanceMode
+    let onListViewport: (NSTableView, Bool) -> Void
     @State private var showsBlur = false
 
     var body: some View {
-        Color.clear.frame(height: 52)
+        Color.clear.frame(height: EntryListViewport.headerHeight)
             .background {
-                PaperTopBarBlur(appearance: appearance, appearanceMode: appearanceMode, height: 52,
+                PaperTopBarBlur(appearance: appearance, appearanceMode: appearanceMode, height: EntryListViewport.headerHeight,
                                 opacity: showsBlur ? 1 : 0)
                     .animation(.easeInOut(duration: 0.2), value: showsBlur)
             }
@@ -3520,6 +3556,8 @@ private struct TimelineScrollHeader: View {
                     DispatchQueue.main.async {
                         if next != showsBlur { showsBlur = next }
                     }
+                } onListViewport: { table, layoutChanged in
+                    onListViewport(table, layoutChanged)
                 }
             }
     }
@@ -3537,16 +3575,19 @@ private struct TimelineScrollHeader: View {
 /// 3. 目标尚未创建时按短间隔重试，确保列表滚动一定被观察到。
 struct ScrollOffsetObserver: NSViewRepresentable {
     let onOffsetChange: (CGFloat) -> Void
+    var onListViewport: ((NSTableView, Bool) -> Void)? = nil
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         context.coordinator.onOffsetChange = onOffsetChange
+        context.coordinator.onListViewport = onListViewport
         context.coordinator.scheduleAttachment(for: view)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.onOffsetChange = onOffsetChange
+        context.coordinator.onListViewport = onListViewport
         context.coordinator.refreshAttachment(for: nsView)
     }
 
@@ -3561,12 +3602,18 @@ struct ScrollOffsetObserver: NSViewRepresentable {
     /// 只在最近的 SwiftUI 宿主视图（当前栏目）内解析滚动容器。
     /// 卡片/杂志模式的 ScrollView 没有 NSTableView，回退也仅限该宿主视图内部。
     static func findScrollView(from view: NSView) -> NSScrollView? {
+        findTarget(from: view)?.scroll
+    }
+
+    // Keep the table found during traversal even if AppKit inserts a
+    // container between the table and the clip view.
+    private static func findTarget(from view: NSView) -> (scroll: NSScrollView, table: NSTableView?)? {
         guard let host = nearestHostingView(from: view) else { return nil }
         if let table = findTableView(in: host),
            let scrollView = table.enclosingScrollView {
-            return scrollView
+            return (scrollView, table)
         }
-        return findScrollViewInSubtree(host)
+        return findScrollViewInSubtree(host).map { ($0, nil) }
     }
 
     /// 最近的 NSHostingView 祖先：每个 NSSplitViewItem 一栏各自独立宿主，
@@ -3605,7 +3652,11 @@ struct ScrollOffsetObserver: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         var onOffsetChange: (CGFloat) -> Void
+        var onListViewport: ((NSTableView, Bool) -> Void)?
         private(set) weak var clipView: NSClipView?
+        private weak var tableView: NSTableView?
+        private var pendingViewportUpdate = false
+        private var layoutChanged = false
         private var attachmentToken = 0
         private var isAttemptingAttachment = false
         private let maximumAttachmentAttempts = 24
@@ -3618,7 +3669,7 @@ struct ScrollOffsetObserver: NSViewRepresentable {
         /// - 解析到目标且与当前绑定不同 → 改绑（列表 ↔ 杂志切换、List 重建）；
         /// - 解析不到（杂志折页、List 尚未建表）→ 解除旧绑定并等待重试。
         func refreshAttachment(for view: NSView) {
-            guard let scrollView = ScrollOffsetObserver.findScrollView(from: view) else {
+            guard let target = ScrollOffsetObserver.findTarget(from: view) else {
                 if clipView != nil {
                     unbind()
                     onOffsetChange(0)
@@ -3626,11 +3677,12 @@ struct ScrollOffsetObserver: NSViewRepresentable {
                 scheduleAttachment(for: view)
                 return
             }
-            let target = scrollView.contentView
-            if clipView !== target {
-                bind(to: target)
+            let clip = target.scroll.contentView
+            if clipView !== clip || tableView !== target.table {
+                bind(to: clip, table: target.table)
             } else {
-                checkOffset(target)
+                checkOffset(clip)
+                scheduleViewportUpdate(layoutChanged: true)
             }
         }
 
@@ -3644,9 +3696,9 @@ struct ScrollOffsetObserver: NSViewRepresentable {
         private func attemptAttachment(for view: NSView, token: Int, remaining: Int) {
             DispatchQueue.main.async { [weak self, weak view] in
                 guard let self, let view, self.attachmentToken == token, self.clipView == nil else { return }
-                if let scrollView = ScrollOffsetObserver.findScrollView(from: view) {
+                if let target = ScrollOffsetObserver.findTarget(from: view) {
                     self.isAttemptingAttachment = false
-                    self.bind(to: scrollView.contentView)
+                    self.bind(to: target.scroll.contentView, table: target.table)
                     return
                 }
                 guard remaining > 0 else {
@@ -3660,7 +3712,7 @@ struct ScrollOffsetObserver: NSViewRepresentable {
             }
         }
 
-        private func bind(to clipView: NSClipView) {
+        private func bind(to clipView: NSClipView, table: NSTableView?) {
             unbind()
             clipView.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(
@@ -3670,6 +3722,13 @@ struct ScrollOffsetObserver: NSViewRepresentable {
                 object: clipView
             )
             self.clipView = clipView
+            if let table {
+                tableView = table
+                table.postsFrameChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(tableLayoutChanged(_:)),
+                    name: NSView.frameDidChangeNotification, object: table)
+                scheduleViewportUpdate(layoutChanged: true)
+            }
             checkOffset(clipView)
         }
 
@@ -3684,12 +3743,42 @@ struct ScrollOffsetObserver: NSViewRepresentable {
                     object: clipView
                 )
             }
+            if let tableView {
+                NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: tableView)
+            }
+            pendingViewportUpdate = false
+            layoutChanged = false
+            tableView = nil
             clipView = nil
+        }
+
+        @objc private func tableLayoutChanged(_ notification: Notification) {
+            scheduleViewportUpdate(layoutChanged: true)
+        }
+
+        // AppKit may send multiple bounds and document-size changes in one
+        // layout pass. Read only the final geometry outside that pass.
+        private func scheduleViewportUpdate(layoutChanged: Bool) {
+            guard tableView != nil, onListViewport != nil else { return }
+            self.layoutChanged = self.layoutChanged || layoutChanged
+            guard !pendingViewportUpdate else { return }
+            pendingViewportUpdate = true
+            let token = attachmentToken
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.attachmentToken == token else { return }
+                self.pendingViewportUpdate = false
+                let changed = self.layoutChanged
+                self.layoutChanged = false
+                guard let table = self.tableView, let clip = self.clipView,
+                      table.enclosingScrollView?.contentView === clip else { return }
+                self.onListViewport?(table, changed)
+            }
         }
 
         @objc func boundsChanged(_ notification: Notification) {
             if let clipView = notification.object as? NSClipView {
                 checkOffset(clipView)
+                scheduleViewportUpdate(layoutChanged: false)
             }
         }
 
@@ -3805,16 +3894,19 @@ private struct EntryRowSelectionSurface: View {
 }
 
 struct EntryRow: View, Equatable {
+    static let listInsets = EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
+
     let entry: EntryListItem
     let isSelected: Bool
     let isFocused: Bool
     var showsImages = false
-    var loadsThumbnail = false
+    let imageScope: EntryListImageScope
     var thumbnailStore: ArticleThumbnailStore?
     let palette: ReaderAppearancePalette
     let displayScale: CGFloat
     let translation: TranslatedEntryText?
     let appLanguage: AppLanguage
+    var translatesTitles = false
     @State private var revealsOriginal = false
 
     private var appearancePalette: ReaderAppearancePalette { palette }
@@ -3822,9 +3914,9 @@ struct EntryRow: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.entry == rhs.entry && lhs.isSelected == rhs.isSelected &&
             lhs.isFocused == rhs.isFocused && lhs.showsImages == rhs.showsImages &&
-            lhs.loadsThumbnail == rhs.loadsThumbnail && lhs.thumbnailStore === rhs.thumbnailStore && lhs.palette == rhs.palette &&
+            lhs.imageScope === rhs.imageScope && lhs.thumbnailStore === rhs.thumbnailStore && lhs.palette == rhs.palette &&
             lhs.displayScale == rhs.displayScale && lhs.translation == rhs.translation &&
-            lhs.appLanguage == rhs.appLanguage
+            lhs.appLanguage == rhs.appLanguage && lhs.translatesTitles == rhs.translatesTitles
     }
 
     private var translatedTitle: String? {
@@ -3843,10 +3935,25 @@ struct EntryRow: View, Equatable {
         translatedTitle != nil || translatedSummary != nil
     }
 
-    /// 默认显示译文；鼠标停留整行左侧热区 300ms 后才切回原文。
-    /// 选中行保持译文，不再固定显示原文。
-    private var showsTranslation: Bool {
-        hasTranslation && !revealsOriginal
+    // Preserve page identity for asynchronous translations. With translation
+    // disabled, native row sizing needs only the original Text.
+    private var usesTranslationPages: Bool { translatesTitles || translation != nil }
+
+    @ViewBuilder
+    private func rowText(_ original: String, translated: String?, title: Bool = false) -> some View {
+        if usesTranslationPages {
+            TranslatedTextPage(showsTranslation: translated != nil && !revealsOriginal) {
+                Text(original)
+            } translation: {
+                if title, let translated {
+                    TitleTranslationBadge.inline(fontSize: 12) + Text("  ") + Text(translated)
+                } else {
+                    Text(translated ?? "")
+                }
+            }
+        } else {
+            Text(original)
+        }
     }
 
     private func formattedDate(_ date: Date) -> String {
@@ -3865,7 +3972,20 @@ struct EntryRow: View, Equatable {
         }
     }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if usesTranslationPages {
+            rowContent
+                .translationRevealHotArea(isEnabled: hasTranslation, isRevealingOriginal: $revealsOriginal)
+                .onChange(of: hasTranslation) { _, active in
+                    if !active { revealsOriginal = false }
+                }
+                .onDisappear { revealsOriginal = false }
+        } else {
+            rowContent
+        }
+    }
+
+    private var rowContent: some View {
         HStack(alignment: .top, spacing: 9) {
             Circle()
                 .fill(entry.isRead ? .clear : Color(paperHex: appearancePalette.accentHex))
@@ -3877,45 +3997,29 @@ struct EntryRow: View, Equatable {
                 HStack(alignment: .top, spacing: 9) {
                     VStack(alignment: .leading, spacing: 5) {
                         // Title 独占整行（当隐藏 Desc 时扩展显示至 4 行，确保与普通文章高度一致）。
-                        // 原文与译文叠放：容器高度取两者较大值；两页在 240ms 内从右向左替换，并只保留轻微淡入淡出。
-                        TranslatedTextPage(showsTranslation: translatedTitle != nil && showsTranslation) {
-                            Text(entry.title)
-                        } translation: {
-                            // 保持页面身份稳定，让异步译文到达时也能执行翻页动画。
-                            TitleTranslationBadge.inline(fontSize: 12)
-                                + Text("  ")
-                                + Text(translatedTitle ?? "")
-                        }
-                        .font(.system(.headline, design: .serif).weight(entry.isRead ? .regular : .semibold))
-                        .tracking(0.1)
-                        .foregroundStyle(primaryForegroundColor)
-                        .lineLimit(entry.isSummaryVisible ? 2 : 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        rowText(entry.title, translated: translatedTitle, title: true)
+                            .font(.system(.headline, design: .serif).weight(entry.isRead ? .regular : .semibold))
+                            .tracking(0.1)
+                            .foregroundStyle(primaryForegroundColor)
+                            .lineLimit(entry.isSummaryVisible ? 2 : 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                         // Desc 独占整行（仅在非冗余时渲染）；与标题一致，默认显示译文。
                         if entry.isSummaryVisible {
-                            TranslatedTextPage(showsTranslation: translatedSummary != nil && showsTranslation) {
-                                Text(entry.summaryPreview)
-                            } translation: {
-                                Text(translatedSummary ?? "")
-                            }
-                            .font(.subheadline)
-                            .foregroundStyle(secondaryForegroundColor)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            rowText(entry.summaryPreview, translated: translatedSummary)
+                                .font(.subheadline)
+                                .foregroundStyle(secondaryForegroundColor)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     // 占满剩余宽度，把配图推到最右侧（配图默认靠右，不随文字长度左移）
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     if showsImages, let thumbnailStore, let url = entry.previewImageURL {
-                        Color.clear.frame(width: 68, height: 54)
-                            .overlay {
-                                if loadsThumbnail {
-                                    ArticleThumbnailView(request: .init(accountID: entry.accountID, url: url, pixelSize: Int(68 * displayScale)),
-                                                         store: thumbnailStore, width: 68, height: 54)
-                                }
-                            }
+                        EntryListThumbnail(entryID: entry.id, visibleIDs: imageScope.ids,
+                            request: .init(accountID: entry.accountID, url: url, pixelSize: Int(EntryListThumbnail.width * displayScale)),
+                            store: thumbnailStore)
                             .padding(.top, 2)
                     }
                 }
@@ -3926,8 +4030,9 @@ struct EntryRow: View, Equatable {
                     Text(entry.sourceTitle)
                         .lineLimit(1)
 
-                    if !entry.accountSourceBadge.isEmpty {
-                        Text(entry.accountSourceBadge)
+                    let badge = entry.accountSourceBadge
+                    if !badge.isEmpty {
+                        Text(badge)
                             .font(.caption2)
                             .foregroundStyle(secondaryForegroundColor)
                             .padding(.horizontal, 5)
@@ -3959,15 +4064,8 @@ struct EntryRow: View, Equatable {
             }
         }
         .padding(.vertical, 6)
-        .translationRevealHotArea(
-            isEnabled: hasTranslation,
-            isRevealingOriginal: $revealsOriginal
-        )
         .accessibilityElement(children: .combine)
         .accessibilityHint(I18N.localized("单击以在右侧打开文章"))
-        .onChange(of: hasTranslation) { _, hasTranslation in
-            if !hasTranslation { revealsOriginal = false }
-        }
     }
 
     private var appearanceMutedColor: Color {

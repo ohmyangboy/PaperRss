@@ -359,14 +359,32 @@ final class TimelinePresentationTests: XCTestCase {
         let entry = EntryListItem(id: "image", feedID: UUID(), title: "Short title", sourceTitle: "Feed",
                                   previewImageURL: URL(string: "https://example.invalid/image.jpg"))
         func height(showsImages: Bool, loadsThumbnail: Bool) -> CGFloat {
-            measuredHeight(EntryRow(entry: entry, isSelected: false, isFocused: true,
-                showsImages: showsImages, loadsThumbnail: loadsThumbnail, thumbnailStore: thumbnails,
+            let scope = EntryListImageScope()
+            if loadsThumbnail { scope.update([entry.id]) }
+            return measuredHeight(EntryRow(entry: entry, isSelected: false, isFocused: true,
+                showsImages: showsImages, imageScope: scope, thumbnailStore: thumbnails,
                 palette: ReaderAppearance.default.palette(for: .light), displayScale: 2,
                 translation: nil, appLanguage: .system).environmentObject(icons), width: 280)
         }
         let reserved = height(showsImages: true, loadsThumbnail: false)
         XCTAssertEqual(reserved, height(showsImages: true, loadsThumbnail: true), accuracy: 0.5)
         XCTAssertGreaterThan(reserved, height(showsImages: false, loadsThumbnail: false))
+    }
+
+    func testPlainTitleMatchesPendingTranslationAndMultilineTranslationCanGrow() {
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let icons = FeedIconStore(directory: cache)
+        let entry = EntryListItem(id: "title", feedID: UUID(), title: "Short", sourceTitle: "Feed")
+        func height(enabled: Bool, text: String? = nil) -> CGFloat {
+            measuredHeight(EntryRow(entry: entry, isSelected: false, isFocused: false,
+                imageScope: EntryListImageScope(), palette: ReaderAppearance.default.palette(for: .light),
+                displayScale: 2, translation: text.map { TranslatedEntryText(title: $0) },
+                appLanguage: .system, translatesTitles: enabled).environmentObject(icons), width: 280)
+        }
+        let original = height(enabled: false)
+        XCTAssertEqual(height(enabled: true), original, accuracy: 0.5)
+        XCTAssertGreaterThan(height(enabled: true, text: String(repeating: "一段较长的翻译标题", count: 12)), original)
     }
 
     func testTextOnlyTilesHaveNoReservedImageOrMinimumHeight() {

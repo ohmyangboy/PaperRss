@@ -84,6 +84,10 @@ final class TimelinePresentationMemory: ObservableObject {
     var visibleAnchor: String?
     var visibleRowFrames: [String: CGRect] = [:]
     var viewportFrame: CGRect = .zero
+    #if os(macOS)
+    var lastListViewport: EntryListViewport?
+    #endif
+    let listImages = EntryListImageScope()
     private var listVisibilityTask: Task<Void, Never>?
     private var listVisibilityGeneration: UInt64 = 0
     private var navigationScope: TimelineScope?
@@ -194,6 +198,10 @@ final class TimelinePresentationMemory: ObservableObject {
         visibleAnchor = nil
         visibleRowFrames = [:]
         viewportFrame = .zero
+        #if os(macOS)
+        lastListViewport = nil
+        #endif
+        listImages.update([])
         browseAnchor = nil
         magazineAnchor = nil
         restoreAnchor = nil
@@ -210,6 +218,42 @@ struct TimelineRowFrames: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Changes here must not invalidate the shared timeline or its parent window.
+@MainActor
+final class EntryListImageScope {
+    let ids = CurrentValueSubject<Set<String>, Never>([])
+
+    func update(_ next: Set<String>) {
+        if ids.value != next { ids.send(next) }
+    }
+}
+
+/// Keep the slot in the row's layout at all times. Only its overlay subscribes
+/// to demand, so one image entering the prefetch window cannot rebuild List.
+struct EntryListThumbnail: View {
+    static let width: CGFloat = 68
+    static let height: CGFloat = 54
+
+    let entryID: String
+    let visibleIDs: CurrentValueSubject<Set<String>, Never>
+    let request: ArticleThumbnailRequest
+    let store: ArticleThumbnailStore
+    @State private var activeID: String?
+
+    var body: some View {
+        Color.clear.frame(width: Self.width, height: Self.height)
+            .overlay {
+                if activeID == entryID {
+                    ArticleThumbnailView(request: request, store: store, width: Self.width, height: Self.height)
+                }
+            }
+            .onReceive(visibleIDs) { ids in
+                let next = ids.contains(entryID) ? entryID : nil
+                if activeID != next { activeID = next }
+            }
     }
 }
 
@@ -255,10 +299,11 @@ struct ArticleThumbnailView: View {
             do {
                 let image = try await store.image(for: request)
                 try Task.checkCancellation()
-                withAnimation(.easeOut(duration: 0.15)) {
-                    loadedRequest = request
-                    loaded = image
-                }
+                // Keep the fade local to the image/placeholder transition.
+                // An explicit animated transaction for every delivery adds
+                // significant CPU work while scrolling past uncached images.
+                loadedRequest = request
+                loaded = image
             } catch {
                 guard !Task.isCancelled else { return }
                 loaded = nil

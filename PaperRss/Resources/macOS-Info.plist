@@ -10,6 +10,8 @@
     <string>AppIcon</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.news</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>连接同一局域网中的 Papery，发送你选择的订阅、阅读账户或 AI 配置。</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>读取系统播放声音的实时强度，让阅读目录随音乐跳动。音频仅在内存中处理，不保存或上传，不使用麦克风。</string>
     <key>NSAppTransportSecurity</key>

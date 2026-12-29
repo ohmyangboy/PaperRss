@@ -6,8 +6,12 @@ import Darwin
 
 private let maximumFrame = 1_048_576
 
-private func transferHello(sessionID: String, purpose: TransferPurpose) -> Data {
-    Data((purpose == .aiConfiguration ? sessionID : "subscriptions:" + sessionID).utf8)
+func transferHello(sessionID: String, purpose: TransferPurpose) -> Data {
+    switch purpose {
+    case .aiConfiguration: Data(sessionID.utf8)
+    case .subscriptions: Data(("subscriptions:" + sessionID).utf8)
+    case .readerAccounts: Data(("readerAccounts:" + sessionID).utf8)
+    }
 }
 
 private func parameters(secret: Data, identity: String) -> NWParameters {
@@ -21,7 +25,7 @@ private func parameters(secret: Data, identity: String) -> NWParameters {
     }
     sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
     sec_protocol_options_set_max_tls_protocol_version(options, .TLSv12)
-    sec_protocol_options_append_tls_ciphersuite(options, tls_ciphersuite_t(rawValue: UInt16(TLS_PSK_WITH_AES_128_GCM_SHA256))!)
+    sec_protocol_options_append_tls_ciphersuite(options, tls_ciphersuite_t(rawValue: TLS_PSK_WITH_AES_128_GCM_SHA256)!)
     sec_protocol_options_set_tls_tickets_enabled(options, false)
     sec_protocol_options_set_tls_resumption_enabled(options, false)
     let result = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
@@ -138,8 +142,10 @@ public final class PairingServer: ObservableObject {
     @Published public private(set) var stateDescription = "准备配对"
     public var onConsumed: (() -> Void)?
     public var onInvalidated: (() -> Void)?
+    public var onReaderPreview: (() -> Void)?
     private var listener: NWListener?
     private var connection: NWConnection?
+    private var readerCredentials: (@Sendable ([UUID]) async throws -> [ReaderLogin])?
     private var payload: Data?
     private var offer: PairingOffer?
     private var monitor: NWPathMonitor?
@@ -165,7 +171,17 @@ public final class PairingServer: ObservableObject {
         return try await start(payload: JSONEncoder().encode(subscriptions), purpose: .subscriptions)
     }
 
-    private func start(payload: Data, purpose: TransferPurpose?) async throws -> PairingOffer {
+    public func start(readers manifest: ReaderManifest,
+                      credentials: @escaping @Sendable ([UUID]) async throws -> [ReaderLogin]) async throws -> PairingOffer {
+        try Task.checkCancellation()
+        stop()
+        try manifest.validate()
+        return try await start(payload: JSONEncoder().encode(manifest), purpose: .readerAccounts,
+                               credentials: credentials)
+    }
+
+    private func start(payload: Data, purpose: TransferPurpose?,
+                       credentials: (@Sendable ([UUID]) async throws -> [ReaderLogin])? = nil) async throws -> PairingOffer {
         try Task.checkCancellation()
         guard payload.count <= maximumFrame else { throw TransferError.tooLarge }
         let hosts = Self.localHosts()
@@ -176,6 +192,7 @@ public final class PairingServer: ObservableObject {
         let sessionID = UUID().uuidString
         let instance = generation
         let listener = try NWListener(using: parameters(secret: secret, identity: sessionID))
+        readerCredentials = credentials
         self.listener = listener; self.payload = payload; initialHosts = hosts
         stateDescription = "正在准备连接"
         listener.newConnectionHandler = { [weak self] connection in
@@ -241,7 +258,8 @@ public final class PairingServer: ObservableObject {
         self.connection = connection
         stateDescription = "正在建立安全连接"
         let timer = DispatchWorkItem { connection.cancel() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timer)
+        let timeout = offer.effectivePurpose == .readerAccounts ? max(0, offer.expiresAt.timeIntervalSinceNow) : 10
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
         transfer = Task { [weak self] in
             defer { timer.cancel(); connection.cancel() }
             do {
@@ -256,8 +274,36 @@ public final class PairingServer: ObservableObject {
                 self.stateDescription = "正在发送配置"
                 // Consume before the first payload byte: interruptions require a new QR.
                 self.payload = nil; self.offer = nil; self.listener?.cancel(); self.listener = nil
+                if offer.effectivePurpose == .readerAccounts { self.onReaderPreview?() }
                 try await io.send(payload)
-                guard try await io.receive() == Data("received".utf8) else { throw TransferError.connectionFailed }
+                if offer.effectivePurpose == .readerAccounts {
+                    let manifest = try JSONDecoder().decode(ReaderManifest.self, from: payload)
+                    let selected = try JSONDecoder().decode([UUID].self, from: try await io.receive())
+                    try manifest.validateSelection(selected)
+                    guard self.generation == instance, let credentials = self.readerCredentials,
+                          offer.expiresAt > Date() else { throw TransferError.expired }
+                    // The Mac may be waiting for a human decision. A disconnect or
+                    // premature acknowledgement must dismiss that prompt immediately.
+                    let acknowledgement = Task { @MainActor in
+                        let reply = try? await io.receive()
+                        guard self.generation == instance else { return false }
+                        guard self.readerCredentials == nil, reply == Data("received".utf8) else {
+                            self.fail(.connectionFailed)
+                            return false
+                        }
+                        return true
+                    }
+                    defer { acknowledgement.cancel() }
+                    let values = try await credentials(selected)
+                    try Task.checkCancellation()
+                    guard self.generation == instance, offer.expiresAt > Date() else { throw TransferError.expired }
+                    try ReaderLogin.validate(values, selected: selected)
+                    self.readerCredentials = nil
+                    try await io.send(JSONEncoder().encode(values))
+                    guard await acknowledgement.value else { return }
+                } else {
+                    guard try await io.receive() == Data("received".utf8) else { throw TransferError.connectionFailed }
+                }
                 guard self.generation == instance else { return }
                 self.stop(); self.stateDescription = "已发送到 iPhone"
                 self.onConsumed?()
@@ -280,6 +326,7 @@ public final class PairingServer: ObservableObject {
         listener?.cancel(); listener = nil
         connection?.cancel(); connection = nil
         monitor?.cancel(); monitor = nil
+        readerCredentials = nil
         payload = nil; offer = nil; initialHosts = []
     }
 
@@ -302,5 +349,87 @@ public final class PairingServer: ObservableObject {
             if PairingOffer.isPrivateIPv4(host) { hosts.insert(host) }
         }
         return Array(hosts.sorted().prefix(8))
+    }
+}
+
+
+/// The preview and selected credentials travel over one connection. The sender
+/// consumes the QR before the preview, even when the receiver subsequently cancels.
+public actor ReaderPairingSession {
+    private let offer: PairingOffer
+    private var io: ConnectionIO?
+    private var manifest: ReaderManifest?
+    private var started = false
+    private var consumed = false
+    public init(offer: PairingOffer) { self.offer = offer }
+
+    public func preview() async throws -> ReaderManifest {
+        guard !started, !consumed else { throw TransferError.alreadyConsumed }
+        try offer.validate()
+        guard offer.effectivePurpose == .readerAccounts else { throw TransferError.wrongPurpose }
+        started = true
+        for host in offer.hosts {
+            try Task.checkCancellation()
+            guard !consumed else { throw CancellationError() }
+            try offer.validate()
+            let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: offer.port)!,
+                                          using: parameters(secret: offer.secret, identity: offer.sessionID))
+            let channel = ConnectionIO(connection)
+            io = channel
+            let timer = DispatchWorkItem { connection.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 8, execute: timer)
+            defer { timer.cancel() }
+            do {
+                let value = try await withTaskCancellationHandler {
+                    try await channel.ready()
+                    try await channel.send(transferHello(sessionID: offer.sessionID, purpose: .readerAccounts))
+                    return try JSONDecoder().decode(ReaderManifest.self, from: try await channel.receive())
+                } onCancel: { connection.cancel() }
+                try Task.checkCancellation()
+                guard !consumed else { throw CancellationError() }
+                try offer.validate()
+                try value.validate()
+                manifest = value
+                DispatchQueue.global().asyncAfter(deadline: .now() + max(0, offer.expiresAt.timeIntervalSinceNow)) {
+                    connection.cancel()
+                }
+                return value
+            } catch {
+                connection.cancel()
+                io = nil
+                if consumed || Task.isCancelled { throw CancellationError() }
+                if error is DecodingError { throw TransferError.invalidSnapshot }
+                if let failure = error as? TransferError, failure != .connectionFailed { throw failure }
+            }
+        }
+        throw TransferError.connectionFailed
+    }
+
+    public func confirm(_ selected: [UUID]) async throws -> [ReaderLogin] {
+        guard !consumed, let manifest, let io else { throw TransferError.alreadyConsumed }
+        consumed = true
+        defer { cancel() }
+        try offer.validate()
+        try manifest.validateSelection(selected)
+        let connection = io.connection
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await io.send(JSONEncoder().encode(selected))
+            let data = try await io.receive()
+            guard let result = try? JSONDecoder().decode([ReaderLogin].self, from: data) else { throw TransferError.invalidSnapshot }
+            try ReaderLogin.validate(result, selected: selected)
+            try Task.checkCancellation()
+            try offer.validate()
+            try await io.send(Data("received".utf8))
+            try Task.checkCancellation()
+            return result
+        } onCancel: { connection.cancel() }
+    }
+
+    public func cancel() {
+        consumed = true
+        io?.connection.cancel()
+        io = nil
+        manifest = nil
     }
 }

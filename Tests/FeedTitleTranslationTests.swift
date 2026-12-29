@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import PaperRssCore
 
@@ -75,6 +76,37 @@ final class FeedTitleTranslationCoordinatorTests: XCTestCase {
         // 三个翻译单元合并成一次请求。
         XCTAssertEqual(recorder.batches.count, 1)
         XCTAssertEqual(Set(recorder.batches[0]), ["Alpha", "Alpha summary", "Beta"])
+    }
+
+    func testOnePublicationForAnEntireViewportOfTitlesAndSummaries() async {
+        let feedID = UUID()
+        let coordinator = FeedTitleTranslationCoordinator(
+            configurationProvider: {
+                TitleTranslationContext(sessionID: "s1", targetLanguage: "简体中文", feedLists: [feedID: .whitelist])
+            },
+            translate: { texts, _ in
+                TitleTranslationBatchResult(translations: Dictionary(uniqueKeysWithValues: texts.map { ($0, "译文 " + $0) }))
+            },
+            maximumCachedTranslations: 10
+        )
+        coordinator.debounceInterval = .milliseconds(5)
+        var publications = 0
+        let observer = coordinator.$translations.dropFirst().sink { _ in publications += 1 }
+        defer { observer.cancel() }
+        let entries = (0..<10).map {
+            candidate(String($0), feedID: feedID, title: "Title \($0)", summary: "Summary \($0)")
+        }
+        coordinator.updateScope(entries)
+        await waitFor("一次展示范围的完整译文") {
+            coordinator.translations.count == entries.count &&
+                coordinator.translations.values.allSatisfy { $0.title != nil && $0.summary != nil }
+        }
+        XCTAssertEqual(publications, 1, "A batch should invalidate the timeline once, even when it contains both fields")
+        coordinator.updateScope((10..<20).map { candidate(String($0), feedID: feedID, title: "Title \($0)") })
+        await waitFor("下一批译文替换旧缓存") {
+            coordinator.translations.count == 10 && (10..<20).allSatisfy { coordinator.translations[String($0)]?.title != nil }
+        }
+        XCTAssertEqual(publications, 2, "Evictions should be published with the new batch")
     }
 
     func testAdjacentPageTitlesAndSummariesFinishAcrossBoundedBatches() async {

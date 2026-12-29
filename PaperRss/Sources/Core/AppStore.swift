@@ -95,7 +95,7 @@ public final class AppStore: ObservableObject {
 
     /// Feed 图标仓库：行渲染经它同步查询已就绪图标，杜绝 AsyncImage 加载期闪烁。
     public let iconStore = FeedIconStore()
-    public let thumbnailStore = ArticleThumbnailStore()
+    public let thumbnailStore: ArticleThumbnailStore
     private lazy var previewBackfill = ArticlePreviewBackfill(database: libraryDatabase)
 
     @Published public private(set) var feeds: [Feed] = []
@@ -412,6 +412,7 @@ public final class AppStore: ObservableObject {
         self.feedFetcher = { feed in try await actualFetcher(feed, false) }
         self.directFeedFetcher = actualFetcher
         self.customSession = customSession
+        self.thumbnailStore = ArticleThumbnailStore()
         self.llm = LLMService(port: URLSessionAIModelAdapter(session: customSession ?? .shared))
         self.preparationEngine = ArticlePreparationEngine(pageLoader: pageLoader ?? DefaultArticlePageLoader())
         let applicationSupport = (try? fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)) ?? fileManager.temporaryDirectory
@@ -559,7 +560,8 @@ public final class AppStore: ObservableObject {
         credentialStore: CredentialStore? = nil,
         pageLoader: (any ArticlePageLoading)? = nil,
         aiModelPort: (any AIModelPort)? = nil,
-        articleFetchPreferences: UserDefaults? = nil
+        articleFetchPreferences: UserDefaults? = nil,
+        thumbnailStore: ArticleThumbnailStore = ArticleThumbnailStore()
     ) {
         let actualFetcher: @Sendable (Feed, Bool) async throws -> FeedFetchResult
         if let customFeedFetcher {
@@ -572,6 +574,7 @@ public final class AppStore: ObservableObject {
         self.feedFetcher = { feed in try await actualFetcher(feed, false) }
         self.directFeedFetcher = actualFetcher
         self.customSession = nil
+        self.thumbnailStore = thumbnailStore
         self.llm = LLMService(port: aiModelPort ?? URLSessionAIModelAdapter())
         self.preparationEngine = ArticlePreparationEngine(pageLoader: pageLoader ?? DefaultArticlePageLoader())
         let tempDir = FileManager.default.temporaryDirectory
@@ -1059,7 +1062,9 @@ public final class AppStore: ObservableObject {
         for offset in stride(from: 0, to: entryIDs.count, by: 100) {
             guard !Task.isCancelled else { break }
             let ids = Array(entryIDs[offset..<min(offset + 100, entryIDs.count)])
-            if let count = try? await previewBackfill.prepare(entryIDs: ids), count > 0 { didChange = true }
+            if let batch = try? await previewBackfill.prepareBatch(entryIDs: ids), batch.imageURLsChanged {
+                didChange = true
+            }
         }
         if didChange { timelineRevision &+= 1 }
     }

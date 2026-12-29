@@ -62,6 +62,55 @@ final class ScrollOffsetObserverTests: XCTestCase {
         XCTAssertTrue(ScrollOffsetObserver.nearestHostingView(from: splitView) == nil)
     }
 
+    func testViewportCoalescesBoundsAndDiscardsWorkForReplacedTables() async {
+        let host = TestHostingView()
+        let probe = NSView()
+        let scroll = NSScrollView()
+        host.addSubview(probe)
+        host.addSubview(scroll)
+        let coordinator = ScrollOffsetObserver { _ in }.makeCoordinator()
+        var reports: [(NSTableView, Bool)] = []
+        coordinator.onListViewport = { reports.append(($0, $1)) }
+        func drainUpdates() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        func scrollNotification() {
+            NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        }
+
+        let old = NSTableView()
+        scroll.documentView = old
+        coordinator.refreshAttachment(for: probe)
+        scrollNotification()
+        let new = NSTableView()
+        let wrapper = NSView()
+        wrapper.addSubview(new)
+        scroll.documentView = wrapper
+        coordinator.refreshAttachment(for: probe)
+        scrollNotification()
+        XCTAssertTrue(reports.isEmpty, "A viewport update may not mutate state inside List layout")
+        await drainUpdates()
+        XCTAssertEqual(reports.count, 1)
+        XCTAssertTrue(reports.first?.0 === new)
+        XCTAssertEqual(reports.first?.1, true)
+
+        scrollNotification()
+        scrollNotification()
+        NotificationCenter.default.post(name: NSView.frameDidChangeNotification, object: old)
+        await drainUpdates()
+        XCTAssertEqual(reports.map { $0.1 }, [true, false])
+        scrollNotification()
+        NotificationCenter.default.post(name: NSView.frameDidChangeNotification, object: new)
+        await drainUpdates()
+        XCTAssertEqual(reports.map { $0.1 }, [true, false, true])
+        scrollNotification()
+        coordinator.unbind()
+        await drainUpdates()
+        XCTAssertEqual(reports.count, 3)
+    }
+
     /// 复现「列表 → 杂志 → 列表」：旧列表滚动视图被杂志替换时必须解绑，
     /// 而不是越过宿主误绑侧边栏；回到列表后必须改绑到新的列表滚动视图。
     func testRebindsWhenTimelineStyleSwitches() {

@@ -66,6 +66,12 @@ private actor ThumbnailDownloadGate {
 private actor ThumbnailDiskCache {
     let directory: URL
     let byteLimit: Int
+    // The actor serializes all writes. Rebuild the FIFO only on the first
+    // write or when the cache directory was changed outside this actor.
+    private var filesByAge: [(name: String, bytes: Int)] = []
+    private var byteCount = 0
+    private var indexedDirectoryDate: Date?
+
     init(directory: URL, byteLimit: Int) {
         self.directory = directory
         self.byteLimit = max(0, byteLimit)
@@ -83,23 +89,50 @@ private actor ThumbnailDiskCache {
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: directory.appendingPathComponent(key + ".jpg"), options: .atomic)
-            let files = try fm.contentsOfDirectory(at: directory,
-                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
-                .filter { $0.pathExtension == "jpg" }
-                .compactMap { url -> (URL, Int, Date)? in
-                    guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
-                    return (url, v.fileSize ?? 0, v.contentModificationDate ?? .distantPast)
-                }.sorted { $0.2 < $1.2 }
-            var bytes = files.reduce(0) { $0 + $1.1 }
-            var count = files.count
-            for file in files where bytes > byteLimit || count > 1024 {
-                if (try? fm.removeItem(at: file.0)) != nil { bytes -= file.1; count -= 1 }
+            try refreshIndexIfNeeded()
+            let name = key + ".jpg"
+            try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+            if let old = filesByAge.firstIndex(where: { $0.name == name }) {
+                byteCount -= filesByAge.remove(at: old).bytes
             }
+            filesByAge.append((name, data.count))
+            byteCount += data.count
+            var index = 0
+            while index < filesByAge.count, byteCount > byteLimit || filesByAge.count > 1024 {
+                let oldest = filesByAge[index]
+                do {
+                    try fm.removeItem(at: directory.appendingPathComponent(oldest.name))
+                    filesByAge.remove(at: index)
+                    byteCount -= oldest.bytes
+                } catch {
+                    // A locked entry must not prevent eviction of later files.
+                    index += 1
+                }
+            }
+            indexedDirectoryDate = index == 0 ? try directoryDate() : nil
         } catch {
             // Cache storage is optional. A read-only/full disk must not affect
             // the article database or prevent displaying a decoded image.
+            indexedDirectoryDate = nil
         }
+    }
+
+    private func directoryDate() throws -> Date? {
+        try FileManager.default.attributesOfItem(atPath: directory.path)[.modificationDate] as? Date
+    }
+
+    private func refreshIndexIfNeeded() throws {
+        if let indexedDirectoryDate, try directoryDate() == indexedDirectoryDate { return }
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        filesByAge = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+            .filter { $0.pathExtension == "jpg" }
+            .compactMap { file -> (String, Int, Date)? in
+                guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true else { return nil }
+                return (file.lastPathComponent, values.fileSize ?? 0, values.contentModificationDate ?? .distantPast)
+            }
+            .sorted { $0.2 < $1.2 }
+            .map { ($0.0, $0.1) }
+        byteCount = filesByAge.reduce(0) { $0 + $1.bytes }
     }
 }
 

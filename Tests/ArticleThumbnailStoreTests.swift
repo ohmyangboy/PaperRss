@@ -97,6 +97,83 @@ final class ArticleThumbnailStoreTests: XCTestCase {
         XCTAssertTrue(files[0].hasSuffix(".jpg"))
     }
 
+    func testFullDiskCacheEvictsOldestAcrossSuccessiveWrites() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try png(width: 200, height: 160)
+        for index in 0..<1024 {
+            let url = directory.appendingPathComponent("old-\(index).jpg")
+            try data.write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000 + Double(index))],
+                                                  ofItemAtPath: url.path)
+        }
+        let store = ArticleThumbnailStore(directory: directory) { _ in data }
+        let start = ProcessInfo.processInfo.systemUptime
+        for index in 0..<40 {
+            _ = try await store.image(for: request("new-\(index)"))
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        let names = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+        XCTAssertEqual(names.count, 1024)
+        XCTAssertFalse(names.contains("old-39.jpg"))
+        XCTAssertTrue(names.contains("old-40.jpg"))
+        XCTAssertTrue(names.contains(request("new-39").cacheKey + ".jpg"))
+        print(String(format: "ENTRY_CACHE files=1024 newImages=40 elapsedMS=%.1f", elapsed * 1000))
+    }
+
+    func testDiskByteLimitCountsReplacementsOnceAndDetectsExternalChanges() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let data = try png(width: 200, height: 160)
+        let fm = FileManager.default
+        func file(_ suffix: String) -> URL {
+            directory.appendingPathComponent(request(suffix).cacheKey + ".jpg")
+        }
+        let initial = ArticleThumbnailStore(directory: directory) { _ in data }
+        _ = try await initial.image(for: request("expired"))
+        let encoded = try Data(contentsOf: file("expired"))
+        let old = Date().addingTimeInterval(-8 * 24 * 3600)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: file("expired").path)
+        let store = ArticleThumbnailStore(directory: directory, diskLimit: 2 * encoded.count) { _ in data }
+        _ = try await store.image(for: request("second"))
+        _ = try await store.image(for: request("expired"))
+        XCTAssertTrue(fm.fileExists(atPath: file("second").path), "Replacing an expired key must not double-charge its bytes")
+        _ = try await store.image(for: request("third"))
+        XCTAssertFalse(fm.fileExists(atPath: file("second").path))
+        XCTAssertTrue(fm.fileExists(atPath: file("expired").path))
+
+        // Another store can change the directory while this one is alive.
+        try encoded.write(to: file("external"))
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: file("external").path)
+        _ = try await store.image(for: request("fourth"))
+        XCTAssertFalse(fm.fileExists(atPath: file("external").path))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: directory.path).count, 2)
+    }
+
+    #if os(macOS)
+    func testLockedOldestThumbnailDoesNotBlockFurtherEviction() async throws {
+        let directory = temporaryDirectory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: directory) }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let locked = directory.appendingPathComponent("locked.jpg")
+        let other = directory.appendingPathComponent("evictable.jpg")
+        let data = try png(width: 200, height: 160)
+        let limit = 16 * 1024
+        try Data(count: limit / 2).write(to: locked)
+        try Data(count: limit / 2).write(to: other)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: locked.path)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: locked.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: locked.path) }
+        let store = ArticleThumbnailStore(directory: directory, diskLimit: limit) { _ in data }
+        _ = try await store.image(for: request("fresh"))
+        XCTAssertTrue(fm.fileExists(atPath: locked.path))
+        XCTAssertFalse(fm.fileExists(atPath: other.path))
+        XCTAssertTrue(fm.fileExists(atPath: directory.appendingPathComponent(request("fresh").cacheKey + ".jpg").path))
+    }
+    #endif
+
     func testConcurrentDownloadsAreBounded() async throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -216,3 +216,120 @@ final class SubscriptionTransferTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class ReaderPairingTests: XCTestCase {
+    func testEndpointAndSelection() throws {
+        let row = ReaderAccountPreview(provider: .freshRSS, name: "A", endpoint: "https://Example.org/p/")
+        let list = ReaderManifest(accounts: [row])
+        XCTAssertEqual(try row.provider.endpoint(row.endpoint).absoluteString, "https://example.org/p/api/greader.php")
+        XCTAssertEqual(try ReaderProvider.miniflux.endpoint("https://example.org/sub/reader/api/0/").absoluteString,
+                       "https://example.org/sub")
+        for invalid in ["http://example.org", "file:///etc", "https://u:x@example.org", "https://127.0.0.1",
+                        "https://example.org?key=x", "https://169.254.169.254", "https://example.org/%2e%2e/a"] {
+            XCTAssertThrowsError(try row.provider.endpoint(invalid))
+        }
+        XCTAssertThrowsError(try list.validateSelection([]))
+        XCTAssertThrowsError(try list.validateSelection([UUID()]))
+        XCTAssertThrowsError(try list.validateSelection([row.id, row.id]))
+        XCTAssertThrowsError(try ReaderManifest(accounts: [row, row]).validate())
+        XCTAssertEqual(Set([TransferPurpose.aiConfiguration, .subscriptions, .readerAccounts].map {
+            transferHello(sessionID: "session", purpose: $0)
+        }).count, 3)
+    }
+
+    func testReaderPurposeExpiryAndCancel() async throws {
+        let old = PairingOffer(hosts: ["192.168.1.2"], port: 1234, sessionID: UUID().uuidString,
+                               secret: Data(repeating: 1, count: 32), expiresAt: Date().addingTimeInterval(45))
+        do { _ = try await ReaderPairingSession(offer: old).preview(); XCTFail() }
+        catch { XCTAssertEqual(error as? TransferError, .wrongPurpose) }
+        let expired = PairingOffer(hosts: old.hosts, port: old.port, sessionID: old.sessionID,
+                                   secret: old.secret, expiresAt: .distantPast, purpose: .readerAccounts)
+        do { _ = try await ReaderPairingSession(offer: expired).preview(); XCTFail() }
+        catch { XCTAssertEqual(error as? TransferError, .expired) }
+        let session = ReaderPairingSession(offer: old)
+        await session.cancel()
+        do { _ = try await session.confirm([UUID()]); XCTFail() }
+        catch { XCTAssertEqual(error as? TransferError, .alreadyConsumed) }
+    }
+
+    func testCancelAfterEncryptedPreviewNeverRequestsCredentials() async throws {
+        let server = PairingServer()
+        defer { server.stop() }
+        let entry = ReaderAccountPreview(provider: .freshRSS, name: "A", endpoint: "https://example.org")
+        let invalidated = expectation(description: "Preview connection consumed")
+        server.onInvalidated = { invalidated.fulfill() }
+        let offer: PairingOffer
+        do {
+            offer = try await server.start(readers: ReaderManifest(accounts: [entry])) { _ in
+                XCTFail("A preview must not load any credentials")
+                return []
+            }
+        } catch TransferError.noLocalNetwork { throw XCTSkip("No LAN for TLS test") }
+        let session = ReaderPairingSession(offer: offer)
+        let preview = try await session.preview()
+        XCTAssertEqual(preview.accounts, [entry])
+        await session.cancel()
+        await fulfillment(of: [invalidated], timeout: 8)
+        do { _ = try await session.confirm([entry.id]); XCTFail() }
+        catch { XCTAssertEqual(error as? TransferError, .alreadyConsumed) }
+    }
+
+    func testEncryptedSelectionAndReplay() async throws {
+        let server = PairingServer()
+        defer { server.stop() }
+        let entries = [ReaderAccountPreview(provider: .freshRSS, name: "A", endpoint: "https://example.org"),
+                       ReaderAccountPreview(provider: .miniflux, name: "B", endpoint: "https://example.net")]
+        let offer: PairingOffer
+        do {
+            offer = try await server.start(readers: ReaderManifest(accounts: entries)) { ids in
+                guard ids == [entries[1].id] else { throw TransferError.invalidSnapshot }
+                return [ReaderLogin(id: ids[0], username: "fixture", password: "test-secret")]
+            }
+        } catch TransferError.noLocalNetwork { throw XCTSkip("No LAN for TLS test") }
+        let decoded = try PairingOffer.parseQRCode(offer.encodedQRCode())
+        XCTAssertEqual(decoded.effectivePurpose, .readerAccounts)
+        let qr = String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self)
+        XCTAssertFalse(qr.contains("test-secret") || qr.contains("example.net") || qr.contains("fixture"))
+        do { _ = try await PairingClient.receiveSubscriptions(offer: decoded); XCTFail() }
+        catch { XCTAssertEqual(error as? TransferError, .wrongPurpose) }
+        let session = ReaderPairingSession(offer: decoded)
+        let preview = try await session.preview()
+        XCTAssertEqual(preview.accounts, entries)
+        let logins = try await session.confirm([entries[1].id])
+        XCTAssertEqual(logins.map(\.id), [entries[1].id])
+        do { _ = try await session.confirm([entries[1].id]); XCTFail() }
+        catch { XCTAssertEqual(error as? TransferError, .alreadyConsumed) }
+        do { _ = try await ReaderPairingSession(offer: decoded).preview(); XCTFail() }
+        catch { XCTAssertTrue(error is TransferError) }
+    }
+}
+
+extension ReaderPairingTests {
+    func testCancelWhileMacReviewsSelectionDismissesApproval() async throws {
+        let server = PairingServer()
+        defer { server.stop() }
+        let entry = ReaderAccountPreview(provider: .freshRSS, name: "A", endpoint: "https://example.org")
+        let previewed = expectation(description: "QR retired")
+        let requested = expectation(description: "Awaiting Mac")
+        let invalidated = expectation(description: "Mac cancelled")
+        server.onReaderPreview = { previewed.fulfill() }
+        server.onInvalidated = { invalidated.fulfill() }
+        let offer: PairingOffer
+        do {
+            offer = try await server.start(readers: ReaderManifest(accounts: [entry])) { _ in
+                requested.fulfill()
+                try await Task.sleep(for: .seconds(20))
+                XCTFail("Must not resume credential lookup after cancellation")
+                return []
+            }
+        } catch TransferError.noLocalNetwork { throw XCTSkip("No LAN for TLS test") }
+        let session = ReaderPairingSession(offer: offer)
+        _ = try await session.preview()
+        let request = Task { try await session.confirm([entry.id]) }
+        await fulfillment(of: [previewed, requested], timeout: 5, enforceOrder: true)
+        await session.cancel()
+        await fulfillment(of: [invalidated], timeout: 5)
+        do { _ = try await request.value; XCTFail() } catch {}
+    }
+}

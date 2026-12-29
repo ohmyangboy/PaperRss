@@ -193,7 +193,7 @@ public final class FeedTitleTranslationCoordinator: ObservableObject {
             // 功能关闭或模型未就绪：停止工作并清空展示，恢复原文。
             if activeSessionID != nil {
                 activeSessionID = nil
-                translations.removeAll()
+                if !translations.isEmpty { translations.removeAll() }
                 translationOrder.removeAll()
                 failedAttempts.removeAll()
             }
@@ -201,7 +201,7 @@ public final class FeedTitleTranslationCoordinator: ObservableObject {
         }
         if activeSessionID != context.sessionID {
             activeSessionID = context.sessionID
-            translations.removeAll()
+            if !translations.isEmpty { translations.removeAll() }
             translationOrder.removeAll()
             failedAttempts.removeAll()
         }
@@ -232,18 +232,7 @@ public final class FeedTitleTranslationCoordinator: ObservableObject {
             attemptedTexts.formUnion(pending.keys)
             let result = await translate(Array(pending.keys), context)
             // 范围变化后仍保存已完成结果；同轮不重试失败文本。
-            for (text, translation) in result.translations {
-                guard !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                for item in pending[text] ?? [] {
-                    var value = translations[item.entryID] ?? TranslatedEntryText()
-                    switch item.field {
-                    case .title: value.title = translation
-                    case .summary: value.summary = translation
-                    }
-                    store(value, for: item.entryID)
-                    failedAttempts.removeValue(forKey: text.stableDigest)
-                }
-            }
+            publishBatch(result.translations, for: pending)
             for text in result.failedTexts {
                 failedAttempts[text.stableDigest, default: 0] += 1
             }
@@ -295,14 +284,33 @@ public final class FeedTitleTranslationCoordinator: ObservableObject {
         return pending
     }
 
-    private func store(_ value: TranslatedEntryText, for entryID: String) {
-        if translations.updateValue(value, forKey: entryID) == nil {
-            translationOrder.append(entryID)
+    /// 标题、摘要与缓存淘汰合并后再发布，避免逐字段唤醒整栏订阅者。
+    private func publishBatch(_ result: [String: String], for pending: [String: [PendingItem]]) {
+        var next = translations
+        var changed = false
+        for (text, translation) in result {
+            guard let items = pending[text],
+                  !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            failedAttempts.removeValue(forKey: text.stableDigest)
+            for item in items {
+                var value = next[item.entryID] ?? TranslatedEntryText()
+                switch item.field {
+                case .title: value.title = translation
+                case .summary: value.summary = translation
+                }
+                if next.updateValue(value, forKey: item.entryID) == nil {
+                    translationOrder.append(item.entryID)
+                }
+                changed = true
+            }
         }
-        while translationOrder.count > maximumCachedTranslations {
-            let oldest = translationOrder.removeFirst()
-            translations.removeValue(forKey: oldest)
+        guard changed else { return }
+        let overflow = translationOrder.count - maximumCachedTranslations
+        if overflow > 0 {
+            for id in translationOrder.prefix(overflow) { next.removeValue(forKey: id) }
+            translationOrder.removeFirst(overflow)
         }
+        translations = next
     }
 }
 

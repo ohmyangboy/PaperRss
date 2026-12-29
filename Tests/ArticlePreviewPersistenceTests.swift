@@ -116,6 +116,31 @@ final class ArticlePreviewPersistenceTests: XCTestCase {
         }
     }
 
+    func testTimelineReloadsOnlyWhenBackfillChangesAnImageURL() async throws {
+        let feed = Feed(title: "Fixture", feedURL: URL(string: "urn:paperrss:previews")!)
+        let entries = [
+            Entry(id: "text", feedID: feed.id, title: "Text", publishedAt: Date(), contentHTML: "<p>Text</p>"),
+            Entry(id: "photo", feedID: feed.id, title: "Photo", publishedAt: Date(),
+                  contentHTML: "<img src='https://publisher.example/photo.jpg'>")
+        ]
+        let store = AppStore(testDatabase: AppDatabase(feeds: [feed], entries: entries, articleCaches: [:],
+            readingStates: [:], artifacts: [], llmConfiguration: .default))
+        try store.libraryDatabase.write { db in
+            try db.execute(sql: "UPDATE articles SET preview_image_url = NULL, preview_extraction_revision = 0")
+        }
+        let original = store.timelineRevision
+        await store.prepareTimelinePreviews(entryIDs: ["text"])
+        XCTAssertEqual(store.timelineRevision, original, "A metadata-only write must not invalidate loaded pages")
+        try store.libraryDatabase.read { db in
+            XCTAssertEqual(try ArticleRecord.fetchOne(db, key: "text")?.previewExtractionRevision, EntryPreviewImage.currentRevision)
+        }
+        await store.prepareTimelinePreviews(entryIDs: ["text", "photo"])
+        XCTAssertEqual(store.timelineRevision, original + 1)
+        XCTAssertEqual(store.fetchTimelinePage(scope: .all).first { $0.id == "photo" }?.previewImageURL?.path, "/photo.jpg")
+        await store.prepareTimelinePreviews(entryIDs: ["photo"])
+        XCTAssertEqual(store.timelineRevision, original + 1)
+    }
+
     func testRevisionTwoRepairsOversizedOriginalUsingStoredDescriptionWithoutChangingArticleState() async throws {
         let (database, root) = try temporaryDatabase()
         defer { try? FileManager.default.removeItem(at: root) }
