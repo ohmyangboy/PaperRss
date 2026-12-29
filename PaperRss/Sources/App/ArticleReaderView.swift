@@ -149,21 +149,18 @@ struct ArticleReaderView: View {
     var isReaderCollapsed = false
     var isZenMode: Bool = false
     var onToggleZenMode: () -> Void = {}
-    @State private var translationDocumentReady = false
     @State private var preparedArticle: PreparedArticle?
     @State private var displayedEntry: Entry?
     @State private var contentUpgrade = ReaderContentUpgradeState()
     @State private var requestedFullContent: (entryID: String, article: PreparedArticle)?
     @State private var isLoading = true
     @State private var showsLoadingIndicator = false
-    /// 命中内存缓存时先保留旧文档；没有旧文档或等待较久时再显示加载遮罩。
-    /// isLoading 语义保持不变，供 onDocumentReady 握手使用。
-    @State private var displaysMemoizedArticle = false
+    /// 仅在正文准备完成时才把加载会话交给 WebView，同篇刷新时旧文档不能代替新文档确认就绪。
+    @State private var displayedLoadSession = 0
     /// 杂志/卡片路由收起阅读器期间旧文档仍然活着（WKWebView 被整栏折叠而非销毁）；
     /// 收起期间就把不透明遮罩盖好，重新呈现时等到新文档首帧上屏才揭开。
     @State private var coversStaleDocument = false
-    /// WebView 里当前这篇文档的 entry（DOM 就绪或首帧绘制后登记）；
-    /// 重新呈现时若它已经是目标文章，遮罩可以直接撤掉（同一篇重进）。
+    /// macOS 首帧绘制或兜底揭盖后登记。重新呈现同一篇时无需等待第二次绘制。
     @State private var onScreenDocumentEntryID: String?
     @State private var documentLoadFailed = false
     @State private var activeLoadEntryID: String?
@@ -198,13 +195,12 @@ struct ArticleReaderView: View {
             (documentLoadFailed && activeLoadEntryID == entry.id && displayedEntry?.id == entry.id)
     }
     private var needsLoadingCover: Bool {
-        // A memoized transition may keep the old document visible briefly.
-        // Once it takes longer, or no document has appeared yet, show progress.
-        coversStaleDocument || (isLoading &&
-            (!displaysMemoizedArticle || showsLoadingIndicator || onScreenDocumentEntryID == nil))
+        // 列表快速切换保留不可操作的旧页，长等待才显示进度。杂志/卡片重新展开时始终先遮住旧页。
+        coversStaleDocument || (isLoading && showsLoadingIndicator)
     }
 
     private var effectiveSummaryArtifact: AIArtifact? {
+        guard store.llmConfiguration.showsAISummary, displayedEntry?.id == entry.id else { return nil }
         if aiWorkspace.projection.entryID == entry.id,
            let streaming = aiWorkspace.projection.summary?.content {
             var art = store.summaryArtifact(for: entry) ?? AIArtifact(
@@ -315,7 +311,7 @@ struct ArticleReaderView: View {
     }
 
     private var savedSelectionAnnotations: [ReaderSelectionAnnotation] {
-        guard !text.isEmpty else { return [] }
+        guard isDisplayedDocumentInteractive, !text.isEmpty else { return [] }
         let articleHash = text.stableDigest
         return store.selectionArtifacts(for: entry, articleHash: articleHash).compactMap { artifact in
             guard let selection = artifact.selectionText,
@@ -336,10 +332,21 @@ struct ArticleReaderView: View {
         ZStack(alignment: .top) {
             if hasReaderContent {
                 readerBody
+                    .allowsHitTesting(canNavigateDisplayedDocument)
+                    .accessibilityHidden(!canNavigateDisplayedDocument)
                     .zIndex(0)
             }
             if needsLoadingCover {
                 loadingOverlay
+                    .task(id: coveredDocumentSession) {
+                        // 首帧信号可能因视图不可见而缺失。遮罩移除、再次收起或切篇都会取消等待。
+                        guard let session = coveredDocumentSession else { return }
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        guard !Task.isCancelled, session == articleLoadSession,
+                              session == displayedLoadSession, activeLoadEntryID == entry.id else { return }
+                        onScreenDocumentEntryID = entry.id
+                        coversStaleDocument = false
+                    }
                     .zIndex(2)
             } else if documentLoadFailed {
                 documentLoadFailureOverlay
@@ -383,9 +390,16 @@ struct ArticleReaderView: View {
         .navigationTitle(entry.title)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .task(id: isLoading) {
+            // 连续切换共用一次等待，切换完成或阅读器消失时由 SwiftUI 取消。
+            guard isLoading else { return }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, isLoading else { return }
+            showsLoadingIndicator = true
+        }
         .task(id: automationIdentity) {
-            guard translationDocumentReady, displayedEntry?.id == entry.id,
-                  let article = preparedArticle else { return }
+            // 语言判定和恢复已存译文不阻塞正文导航。
+            guard isDisplayedDocumentInteractive, let article = preparedArticle else { return }
             let identity = automationIdentity
             let requestedEntry = entry
             let target = store.bilingualTargetLanguage
@@ -409,15 +423,10 @@ struct ArticleReaderView: View {
                 return
             }
             let analysis = await store.languageDetectionService.analyze(article)
-            guard !Task.isCancelled, identity == automationIdentity, translationDocumentReady else { return }
+            guard !Task.isCancelled, identity == automationIdentity, isDisplayedDocumentInteractive else { return }
             let decision = store.autoTranslationDecision(entry: requestedEntry, analysis: analysis)
             store.applyAutoTranslation(decision, entryID: requestedEntry.id)
             requestVisibleTranslationsIfPossible()
-        }
-        .onChange(of: text) { _, newText in
-            if !newText.isEmpty {
-                requestVisibleTranslationsIfPossible()
-            }
         }
         .onChange(of: readerMode) { _, newMode in
             if newMode == .bilingual {
@@ -442,9 +451,10 @@ struct ArticleReaderView: View {
             if collapsed {
                 // 收起后旧文档随时可能被重新揭示；先盖住，等目标文档首帧上屏再揭开。
                 coversStaleDocument = true
-            } else if onScreenDocumentEntryID == entry.id {
-                // 重新呈现的就是已经上屏的文档（同一篇重进），无需遮罩，立即恢复。
-                coversStaleDocument = false
+            } else {
+                // 收起期间旧文档也可能送达首帧。展开时重新核对目标，已失败的当前页要露出失败提示。
+                let failedForCurrentEntry = documentLoadFailed && activeLoadEntryID == entry.id
+                coversStaleDocument = onScreenDocumentEntryID != entry.id && !failedForCurrentEntry
             }
         }
         .onAppear {
@@ -453,8 +463,6 @@ struct ArticleReaderView: View {
         }
         .task(id: "\(entry.id)-\(articleReloadToken)") {
             ArticleSwitchTrace.mark("reader task", entryID: entry.id)
-            let wasWaitingForDocument = isLoading && activeLoadEntryID != nil
-            translationDocumentReady = false
             store.dismissError()
             let requestedEntry = entry
             articleLoadSession += 1
@@ -467,12 +475,7 @@ struct ArticleReaderView: View {
             let requestedAIGeneration = aiWorkspace.attach(entryID: requestedEntry.id)
             activeAIGeneration = requestedAIGeneration
             activeLoadEntryID = requestedEntry.id
-            // 内存命中时短暂保留旧页；其他情况立即显示进度环。
-            // 连续切换时延续加载提示，避免每篇重置后长期只见空白背景。
-            let memoizedPrepared = store.memoizedPreparedArticle(for: requestedEntry)
-            displaysMemoizedArticle = (memoizedPrepared != nil || approvedFullContent != nil)
             isLoading = true
-            showsLoadingIndicator = wasWaitingForDocument
             documentLoadFailed = false
             isSummaryExpanded = false
             visibleBilingualParagraphIDs = []
@@ -488,21 +491,10 @@ struct ArticleReaderView: View {
                 store.markReadFromReader(requestedEntry)
             }
 
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard articleLoadSession == requestedLoadSession,
-                      activeLoadEntryID == requestedEntry.id,
-                      isLoading else { return }
-                showsLoadingIndicator = true
-            }
-
             let prepared: PreparedArticle
             let needsBackgroundRefresh: Bool
             if let approvedFullContent {
                 prepared = approvedFullContent
-                needsBackgroundRefresh = false
-            } else if let memoizedPrepared {
-                prepared = memoizedPrepared
                 needsBackgroundRefresh = false
             } else {
                 #if os(macOS)
@@ -521,8 +513,8 @@ struct ArticleReaderView: View {
 
             displayedEntry = requestedEntry
             preparedArticle = prepared
+            displayedLoadSession = requestedLoadSession
             contentUpgrade.setNeedsRefresh(needsBackgroundRefresh)
-            translationDocumentReady = true
             if store.llmConfiguration.showsAISummary,
                store.llmConfiguration.automaticallyGenerateSummary,
                store.artifact(for: requestedEntry, kind: .summary) == nil,
@@ -549,20 +541,15 @@ struct ArticleReaderView: View {
     }
 
     private var automationIdentity: String {
-        "\(entry.id)|\(articleLoadSession)|\(translationDocumentReady)|\(text.stableDigest)|\(store.autoTranslationRevision)|\(store.aiSettings.hashValue)"
+        guard isDisplayedDocumentInteractive else { return "" }
+        return "\(entry.id)|\(articleLoadSession)|\(store.autoTranslationRevision)|\(store.aiSettings.hashValue)"
     }
 
     private var hasReaderContent: Bool { preparedArticle != nil }
 
-    /// 首帧信号（onDocumentPainted）因脚本被拦截、视图长时间不可见等原因缺失时的兜底揭盖，
-    /// 避免不透明遮罩永久停留在阅读器上。
-    private func scheduleStaleDocumentCoverReleaseFallback(entryID: String) {
-        guard coversStaleDocument else { return }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard coversStaleDocument, activeLoadEntryID == entryID else { return }
-            coversStaleDocument = false
-        }
+    private var coveredDocumentSession: Int? {
+        guard coversStaleDocument, !isReaderCollapsed, isDisplayedDocumentInteractive else { return nil }
+        return displayedLoadSession
     }
 
     private var loadingOverlay: some View {
@@ -571,11 +558,11 @@ struct ArticleReaderView: View {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture {}
-            VStack(spacing: 12) {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel(I18N.localized("正在准备正文…"))
-                if showsLoadingIndicator {
+            if showsLoadingIndicator {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel(I18N.localized("正在准备正文…"))
                     Text(I18N.localized("正在准备正文…"))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -605,7 +592,7 @@ struct ArticleReaderView: View {
                 entry: displayedEntry,
                 feedTitle: store.feed(for: displayedEntry)?.title,
                 article: preparedArticle,
-                loadSession: articleLoadSession,
+                loadSession: displayedLoadSession,
                 contentTopInset: 84,
                 readerParagraphs: readerParagraphs,
                 inlineTranslations: bilingualSegments,
@@ -619,29 +606,26 @@ struct ArticleReaderView: View {
                 isInteractive: isDisplayedDocumentInteractive,
                 allowsNavigationWhenInactive: documentLoadFailed,
                 onDocumentReady: { loadedEntryID in
-                    guard isLoading, activeLoadEntryID == loadedEntryID else { return false }
+                    guard isLoading, activeLoadEntryID == loadedEntryID,
+                          displayedLoadSession == articleLoadSession else { return false }
                     isLoading = false
                     showsLoadingIndicator = false
-                    displaysMemoizedArticle = false
-                    onScreenDocumentEntryID = loadedEntryID
-                    // DOM 就绪 ≠ 首帧上屏：遮罩等 onDocumentPainted 揭开，
-                    // 这里只兜底，避免首帧信号缺失时遮罩永久停留。
-                    scheduleStaleDocumentCoverReleaseFallback(entryID: loadedEntryID)
+                    // 新文档已替换旧 DOM，仍须等它自己绘制后才允许同篇重进跳过遮罩。
+                    if onScreenDocumentEntryID != loadedEntryID { onScreenDocumentEntryID = nil }
                     requestVisibleTranslationsIfPossible()
                     return true
                 },
                 onDocumentPainted: { paintedEntryID in
-                    guard activeLoadEntryID == paintedEntryID else { return }
+                    guard activeLoadEntryID == paintedEntryID, displayedLoadSession == articleLoadSession else { return }
                     ArticleSwitchTrace.mark("first document paint", entryID: paintedEntryID)
                     onScreenDocumentEntryID = paintedEntryID
                     coversStaleDocument = false
                     contentUpgrade.documentPainted(entryID: paintedEntryID)
                 },
                 onDocumentLoadFailed: { loadedEntryID in
-                    guard activeLoadEntryID == loadedEntryID else { return }
+                    guard activeLoadEntryID == loadedEntryID, displayedLoadSession == articleLoadSession else { return }
                     isLoading = false
                     showsLoadingIndicator = false
-                    displaysMemoizedArticle = false
                     coversStaleDocument = false
                     documentLoadFailed = true
                 },
@@ -697,7 +681,7 @@ struct ArticleReaderView: View {
                 entry: displayedEntry,
                 feedTitle: store.feed(for: displayedEntry)?.title,
                 article: preparedArticle,
-                loadSession: articleLoadSession,
+                loadSession: displayedLoadSession,
                 contentTopInset: 64,
                 readerParagraphs: readerParagraphs,
                 inlineTranslations: bilingualSegments,
@@ -711,22 +695,18 @@ struct ArticleReaderView: View {
                 isInteractive: isDisplayedDocumentInteractive,
                 allowsNavigationWhenInactive: documentLoadFailed,
                 onDocumentReady: { loadedEntryID in
-                    guard isLoading, activeLoadEntryID == loadedEntryID else { return false }
+                    guard isLoading, activeLoadEntryID == loadedEntryID,
+                          displayedLoadSession == articleLoadSession else { return false }
                     isLoading = false
                     showsLoadingIndicator = false
-                    displaysMemoizedArticle = false
                     onScreenDocumentEntryID = loadedEntryID
-                    // DOM 就绪 ≠ 首帧上屏：遮罩等 onDocumentPainted 揭开，
-                    // 这里只兜底，避免首帧信号缺失时遮罩永久停留。
-                    scheduleStaleDocumentCoverReleaseFallback(entryID: loadedEntryID)
                     requestVisibleTranslationsIfPossible()
                     return true
                 },
                 onDocumentLoadFailed: { loadedEntryID in
-                    guard activeLoadEntryID == loadedEntryID else { return }
+                    guard activeLoadEntryID == loadedEntryID, displayedLoadSession == articleLoadSession else { return }
                     isLoading = false
                     showsLoadingIndicator = false
-                    displaysMemoizedArticle = false
                     coversStaleDocument = false
                     documentLoadFailed = true
                 },
@@ -1262,9 +1242,8 @@ struct ArticleReaderView: View {
     }
 
     private func requestVisibleTranslationsIfPossible() {
-        guard isDisplayedDocumentInteractive, translationDocumentReady,
+        guard isDisplayedDocumentInteractive, readerMode == .bilingual,
               aiWorkspace.isTranslationContextCurrent(entryID: entry.id, text: text, targetLanguage: store.bilingualTargetLanguage),
-              readerMode == .bilingual,
               !text.isEmpty else { return }
 
         let translatedIDs = Set(bilingualSegments.map(\.id))
@@ -1381,6 +1360,13 @@ struct ArticleReaderView: View {
 }
 
 private enum PaperReaderHeaderBuilder {
+    private static let publicationDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.timeZone = .autoupdatingCurrent
+        return formatter
+    }()
+
     static func headerHTML(
         entry: Entry,
         feedTitle: String?,
@@ -1423,9 +1409,7 @@ private enum PaperReaderHeaderBuilder {
             metaParts.append("<span>\(author.htmlEscaped)</span>")
         }
         if let date = entry.publishedAt {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd HH:mm"
-            metaParts.append("<span>\(formatter.string(from: date))</span>")
+            metaParts.append("<span>\(publicationDateFormatter.string(from: date))</span>")
         }
         let metaHTML = metaParts.joined(separator: " &bull; ")
 
@@ -1713,7 +1697,7 @@ body {
   font-family: var(--paper-body-font-family, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif);
   font-weight: 400;
   line-height: var(--paper-line-height, 1.72);
-  letter-spacing: .006em;
+  letter-spacing: normal;
   overflow-wrap: anywhere;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -1724,6 +1708,7 @@ body > :not(.paper-header-container):not(#paper-rss-toc-rail):not(#paper-rss-toc
 ::selection { background: rgba(116, 137, 100, .24); }
 
 .paper-header-container {
+  letter-spacing: .006em;
   margin: 0 0 24px 0;
   padding: 0;
 }
@@ -2678,13 +2663,68 @@ enum PaperReaderBridge {
             "tocRailLabel": I18N.localized("文章章节导航", englishFallback: "Article Navigation")
         ]
     }
+
+    /// 更新划词选项会收起工具条。每次导航只发一次，语言或开关变化时即时更新。
+    /// 切篇可复用同一份脚本，避免每次 SwiftUI 更新都读取全部本地化文案、序列化 JSON。
+    @MainActor
+    struct SelectionOptionsCache {
+        private var last: (key: (Bool, Bool, Bool, AppLanguage), generation: Int, script: String)?
+
+        mutating func scriptIfNeeded(
+            generation: Int, showsExplanation: Bool, showsAsk: Bool, showsTranslation: Bool
+        ) -> String? {
+            let key = (showsExplanation, showsAsk, showsTranslation, I18N.shared.language.resolvedLocalization())
+            if let last, last.key == key {
+                guard last.generation != generation else { return nil }
+                self.last?.generation = generation
+                return last.script
+            }
+            let options: [String: Any] = [
+                "showsExplanation": showsExplanation,
+                "showsAsk": showsAsk,
+                "showsTranslation": showsTranslation,
+                "labels": PaperReaderBridge.localizedSelectionLabels
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: options, options: [.sortedKeys]),
+                  let json = String(data: data, encoding: .utf8) else { return nil }
+            let script = """
+            (() => {
+              const options = \(json);
+              if (window.paperRssSelectionAssistant) {
+                window.paperRssSelectionAssistant.updateOptions(options);
+              } else {
+                window.paperRssSelectionOptions = options;
+              }
+              window.paperRssTOCRail?.setRailLabel(options.labels?.tocRailLabel);
+              window.paperRssTranslationPresentation?.setLabel(options.labels?.showOriginal);
+            })();
+            """
+            last = (key, generation, script)
+            return script
+        }
+    }
+
+    static func interactivityScript(
+        generation: Int, interactive: Bool, navigationEnabled: Bool, magazineReturn: Bool, observesParagraphs: Bool
+    ) -> String {
+        """
+        (() => {
+          window.paperRssReaderInteractive = \(interactive);
+          window.paperRssReaderNavigationEnabled = \(navigationEnabled);
+          window.paperRssMagazineReturnEnabled = \(magazineReturn);
+          window.paperRssTOCRail?.syncReturn?.();
+          window.paperRssRequestVisibleParagraphs?.(\(generation), \(observesParagraphs));
+        })();
+        """
+    }
+
     static let observerScript = WKUserScript(
         source: """
         (() => {
           var lastOffset = -1;
           var lastParagraphPayload = "";
-          let observedParagraphs = new Map();
-          let allParagraphs = Array.from(document.querySelectorAll("[data-paper-rss-id]"));
+          const observedParagraphs = new Map();
+          let paragraphObserver = null;
           let scheduled = { scroll: false, paragraphs: false };
           let scrollIdleTimer = null;
           window.paperRssReaderScrolling = false;
@@ -2707,7 +2747,7 @@ enum PaperReaderBridge {
 
           const publishParagraphs = () => {
             scheduled.paragraphs = false;
-            if (!window.paperRssReaderInteractive) return;
+            if (!paragraphObserver || !window.paperRssReaderInteractive) return;
             const viewportHeight = Math.max(window.innerHeight || 0, 1);
             const topPreloadBound = -viewportHeight * 0.30;
             const bottomPreloadBound = viewportHeight * 1.30;
@@ -2744,20 +2784,41 @@ enum PaperReaderBridge {
           };
 
           const scheduleParagraphs = () => {
-            if (scheduled.paragraphs) return;
+            if (!paragraphObserver || scheduled.paragraphs) return;
             scheduled.paragraphs = true;
             requestAnimationFrame(publishParagraphs);
           };
 
-          // 原生就绪后重取首屏快照，不依赖 IntersectionObserver 的首次回调时机。
-          window.paperRssRequestVisibleParagraphs = generation => {
+          // 仅在双语模式需要可见段落。原文模式不查询、不注册、也不测量整篇文章。
+          window.paperRssRequestVisibleParagraphs = (generation, enabled = true) => {
             if (String(generation) !== document.querySelector('meta[name="paper-rss-load-generation"]')?.content) return;
-            // Seed only the preload window. Keeping every article node here
-            // caused subsequent layout notifications to remeasure the full text.
-            observedParagraphs = new Map(allParagraphs.filter(node => {
+            if (!enabled) {
+              paragraphObserver?.disconnect();
+              paragraphObserver = null;
+              observedParagraphs.clear();
+              window.paperRssVisibleTranslationNodes = [];
+              return;
+            }
+            if (paragraphObserver) return;
+            const observer = new IntersectionObserver(entries => {
+              if (paragraphObserver !== observer) return;
+              entries.forEach(entry => {
+                const id = entry.target.dataset.paperRssId;
+                if (!id) return;
+                if (entry.isIntersecting) observedParagraphs.set(id, entry.target);
+                else observedParagraphs.delete(id);
+              });
+              scheduleParagraphs();
+            }, { root: null, rootMargin: "30% 0px 50% 0px", threshold: 0 });
+            paragraphObserver = observer;
+            // 首屏快照不能依赖 IntersectionObserver 首次回调的时机。
+            document.querySelectorAll("[data-paper-rss-id]").forEach(node => {
+              observer.observe(node);
               const rect = node.getBoundingClientRect();
-              return rect.bottom > -window.innerHeight * 0.30 && rect.top < window.innerHeight * 1.30;
-            }).map(node => [node.dataset.paperRssId, node]));
+              if (rect.bottom > -window.innerHeight * 0.30 && rect.top < window.innerHeight * 1.30) {
+                observedParagraphs.set(node.dataset.paperRssId, node);
+              }
+            });
             lastParagraphPayload = "";
             scheduleParagraphs();
           };
@@ -2768,23 +2829,6 @@ enum PaperReaderBridge {
             window.paperRssTOCRail?.refresh?.();
           };
           window.addEventListener("paperRssLayoutRefresh", refreshLayout);
-
-          // IntersectionObserver 覆盖当前视口以及屏幕外 30% 的上下预加载缓冲区，
-          // 支持用户快速滚动时的即时 AI 翻译预加载。
-          const observer = new IntersectionObserver(entries => {
-            entries.forEach(entry => {
-              const id = entry.target.dataset.paperRssId;
-              if (!id) return;
-              if (entry.isIntersecting) observedParagraphs.set(id, entry.target);
-              else observedParagraphs.delete(id);
-            });
-            scheduleParagraphs();
-          }, {
-            root: null,
-            rootMargin: "30% 0px 50% 0px",
-            threshold: 0
-          });
-          allParagraphs.forEach(node => observer.observe(node));
 
           document.addEventListener("scroll", () => {
             window.paperRssReaderScrolling = true;
@@ -4913,6 +4957,7 @@ enum PaperReaderBridge {
     static let imageGalleryScript = WKUserScript(
         source: """
         (() => {
+          if (document.images && document.images.length < 2) return;
           const isGalleryContainer = element => {
             if (!element || element.tagName !== "DIV") return false;
             if (element.classList.contains("paper-img-row")) return false;
@@ -5745,6 +5790,42 @@ enum PaperReaderBridge {
 }
 
 #if os(macOS)
+/// 每个窗口最多保留一个尚未展示过文章的空白 WebView。取用后交给阅读器独占，
+/// 不回收已展示内容的 WebView，也不提前安装文章脚本或访问任何资源。
+@MainActor
+final class ReaderWebViewPreloader {
+    private var pending: WKWebView?
+
+    func warmUp() {
+        guard pending == nil else { return }
+        let webView = Self.makeWebView()
+        pending = webView
+        webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
+    }
+
+    func take() -> WKWebView? {
+        defer { pending = nil }
+        pending?.stopLoading()
+        return pending
+    }
+
+    static func makeWebView() -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        // HTML5 <video> fullscreen (and the Fullscreen API in general) is
+        // disabled by default in WKWebView. Without this, the video element's
+        // fullscreen control does nothing on macOS.
+        configuration.preferences.isElementFullscreenEnabled = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        return WKWebView(frame: .zero, configuration: configuration)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var readerWebViewPreloader: ReaderWebViewPreloader?
+}
+
 private final class ArticleWebViewContainer: NSView {
     let webView: WKWebView
 
@@ -5773,6 +5854,7 @@ private final class ArticleWebViewContainer: NSView {
 }
 
 private struct ArticleHTMLView: NSViewRepresentable {
+    @Environment(\.readerWebViewPreloader) private var preloader
     let entry: Entry
     let feedTitle: String?
     let article: PreparedArticle
@@ -5826,84 +5908,76 @@ private struct ArticleHTMLView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeNSView(context: Context) -> ArticleWebViewContainer {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
-        // HTML5 <video> fullscreen (and the Fullscreen API in general) is
-        // disabled by default in WKWebView. Without this, the video element's
-        // fullscreen control does nothing on macOS.
-        configuration.preferences.isElementFullscreenEnabled = true
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        configuration.userContentController.add(
+        let webView = preloader?.take() ?? ReaderWebViewPreloader.makeWebView()
+        let controller = webView.configuration.userContentController
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.scrollMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.visibleParagraphsMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.explainSelectionMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.askSelectionMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.nextArticleMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.documentReadyMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.documentPaintedMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.focusListMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.fontSizeMessageName
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: PaperReaderBridge.readerShortcutMessageName
         )
         // 摘要卡片按钮使用 observerScript (.defaultClient 特权世界) 的全局点击
         // 捕获代理发布 postMessage,在 CSP script-src 'none' 下完美安全触发。
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: "paperRssGenerateSummary"
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: "paperRssToggleSummary"
         )
-        configuration.userContentController.add(
+        controller.add(
             context.coordinator,
             contentWorld: .defaultClient,
             name: "paperRssCopySummary"
         )
-        PaperReaderBridge.installStandardUserScripts(in: configuration.userContentController)
-
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        PaperReaderBridge.installStandardUserScripts(in: controller)
         webView.wantsLayer = true
         webView.layer?.masksToBounds = true
         webView.navigationDelegate = context.coordinator
@@ -5928,12 +6002,9 @@ private struct ArticleHTMLView: NSViewRepresentable {
         let webView = container.webView
         context.coordinator.parent = self
         context.coordinator.loadIfNeeded(into: webView)
-        context.coordinator.synchronizeInteractivity(in: webView)
-        context.coordinator.synchronizeShortcutBindings(in: webView)
+        guard isInteractive else { return }
         context.coordinator.synchronizeAudioWave(in: webView, level: outputVolume.level)
         context.coordinator.synchronizeReaderAppearance(in: webView)
-        webView.evaluateJavaScript("document.documentElement.style.setProperty('--paper-font-size', '\(fontSize)px')")
-        guard isInteractive else { return }
         context.coordinator.synchronizeSummaryCard(in: webView)
         context.coordinator.synchronizeSelectionOptions(in: webView)
         context.coordinator.restoreSelectionAnnotations(in: webView)
@@ -5972,6 +6043,14 @@ private struct ArticleHTMLView: NSViewRepresentable {
             contentWorld: .defaultClient
         )
         webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: PaperReaderBridge.focusListMessageName,
+            contentWorld: .defaultClient
+        )
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: PaperReaderBridge.fontSizeMessageName,
+            contentWorld: .defaultClient
+        )
+        webView.configuration.userContentController.removeScriptMessageHandler(
             forName: PaperReaderBridge.readerShortcutMessageName,
             contentWorld: .defaultClient
         )
@@ -6002,12 +6081,16 @@ private struct ArticleHTMLView: NSViewRepresentable {
         /// 最近一次 DOM 就绪的加载身份：didFinish 消费 navigationLoads 后，
         /// 首帧信号仍能据此找到对应文章。
         private var lastCompletedLoad: (entryID: String, generation: Int)?
+        private var lastPaintedGeneration: Int?
         private var renderedTranslations: [String: String] = [:]
         private var renderedPendingTranslationIDs = Set<String>()
         private var renderedTranslationPreferences: TranslationPreferences?
         private var renderedReaderAppearance: ReaderAppearance?
         private var renderedReaderAppearanceMode: ReaderAppearanceMode?
-        private var renderedSelectionOptionsJSON: String?
+        private var selectionOptions = PaperReaderBridge.SelectionOptionsCache()
+        private var renderedInteractivityScript: String?
+        private var renderedTopInset: CGFloat?
+        private var renderedFontSize: Int?
         private var renderedAudioWaveEnabled: Bool?
         private var renderedAudioWaveLevel: [Int]?
         private struct SummaryRenderSignature: Equatable {
@@ -6028,7 +6111,6 @@ private struct ArticleHTMLView: NSViewRepresentable {
         private var mathScriptsEnabled = false
         weak var webView: WKWebView?
         private var audioSubscription: AnyCancellable?
-        private var renderedShortcutBindingsJSON: String?
         nonisolated(unsafe) private var shortcutBindingsObserver: (any NSObjectProtocol)?
 
         init(parent: ArticleHTMLView) {
@@ -6047,7 +6129,7 @@ private struct ArticleHTMLView: NSViewRepresentable {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, let webView = self.webView else { return }
-                    self.synchronizeShortcutBindings(in: webView, force: true)
+                    self.synchronizeShortcutBindings(in: webView)
                 }
             }
         }
@@ -6058,11 +6140,9 @@ private struct ArticleHTMLView: NSViewRepresentable {
             }
         }
 
-        /// 把当前键位表注入页面全局；文档换页后全局会丢失，因此文档就绪时强制重注入。
-        func synchronizeShortcutBindings(in webView: WKWebView, force: Bool = false) {
+        /// 仅在文档就绪或收到键位变更通知时重建并注入键位表。
+        private func synchronizeShortcutBindings(in webView: WKWebView) {
             let json = ReaderShortcutSettings.shared.javaScriptPayloadJSON
-            guard force || renderedShortcutBindingsJSON != json else { return }
-            renderedShortcutBindingsJSON = json
             Task { @MainActor in
                 _ = try? await webView.callAsyncJavaScript(
                     "window.paperRssShortcutBindings = JSON.parse(bindingsJSON);",
@@ -6074,11 +6154,11 @@ private struct ArticleHTMLView: NSViewRepresentable {
         }
 
         func synchronizeReaderAppearance(in webView: WKWebView, force: Bool = false) {
-            guard force || renderedReaderAppearance != parent.readerAppearance ||
-                    renderedReaderAppearanceMode != parent.readerAppearanceMode ||
-                    renderedTranslationPreferences != parent.translationPreferences else { return }
-            let typographyChanged = force || renderedReaderAppearance != parent.readerAppearance
-            renderedTranslationPreferences = parent.translationPreferences
+            let typographyChanged = renderedReaderAppearance != parent.readerAppearance
+            let appearanceChanged = typographyChanged || renderedReaderAppearanceMode != parent.readerAppearanceMode
+            let needsTranslationStyle = parent.isBilingualMode && renderedTranslationPreferences != parent.translationPreferences
+            guard appearanceChanged || needsTranslationStyle else { return }
+            renderedTranslationPreferences = parent.isBilingualMode ? parent.translationPreferences : nil
             renderedReaderAppearance = parent.readerAppearance
             renderedReaderAppearanceMode = parent.readerAppearanceMode
             let preferences = parent.translationPreferences
@@ -6086,11 +6166,12 @@ private struct ArticleHTMLView: NSViewRepresentable {
                 palette: parent.readerAppearance.palette(for: parent.readerAppearanceMode),
                 mode: parent.readerAppearanceMode
             )
-            let appearanceScript = readerAppearanceJavaScript(parent.readerAppearance, mode: parent.readerAppearanceMode)
+            let appearanceScript = appearanceChanged
+                ? readerAppearanceJavaScript(parent.readerAppearance, mode: parent.readerAppearanceMode) : ""
             Task { @MainActor in
                 _ = try? await webView.callAsyncJavaScript(
                     ReaderTranslationPresentation.bootstrapScript + """
-                    const anchor = Array.from(document.querySelectorAll('[data-paper-rss-id]'))
+                    const anchor = \(force) ? null : Array.from(document.querySelectorAll('[data-paper-rss-id]'))
                       .find(node => node.getBoundingClientRect().bottom > 0);
                     const before = anchor?.getBoundingClientRect().top;
                     \(appearanceScript)
@@ -6102,12 +6183,18 @@ private struct ArticleHTMLView: NSViewRepresentable {
                     contentWorld: .defaultClient
                 )
             }
-            synchronizeImageInversion(in: webView)
+            if !force { synchronizeImageInversion(in: webView) }
         }
 
         func synchronizeAudioWave(in webView: WKWebView, level: CGFloat, force: Bool = false) {
+            // 新文档默认关闭音波。只有同页从开启切到关闭时才需发送一次停用消息。
+            if !parent.showsAudioWave, force || renderedAudioWaveEnabled != true {
+                renderedAudioWaveEnabled = false
+                renderedAudioWaveLevel = nil
+                return
+            }
             let normalizedLevel = min(1, max(0, level))
-            let samples = parent.outputVolume.levels
+            let samples = parent.showsAudioWave ? parent.outputVolume.levels : []
             let levelSignature = samples.map { Int(($0 * 100).rounded()) }
             guard force || renderedAudioWaveEnabled != parent.showsAudioWave ||
                     renderedAudioWaveLevel != levelSignature else { return }
@@ -6236,36 +6323,12 @@ private struct ArticleHTMLView: NSViewRepresentable {
         }
 
         func synchronizeSelectionOptions(in webView: WKWebView) {
-            let showsExplanation = parent.showsSelectionExplanation
-            let showsAsk = parent.showsSelectionAsk
-            let showsTranslation = parent.showsSelectionTranslation
-            let options: [String: Any] = [
-                "showsExplanation": showsExplanation,
-                "showsAsk": showsAsk,
-                "showsTranslation": showsTranslation,
-                "labels": PaperReaderBridge.localizedSelectionLabels
-            ]
-            guard let data = try? JSONSerialization.data(withJSONObject: options),
-                  let json = String(data: data, encoding: .utf8) else { return }
-            // 该函数随每次 SwiftUI 更新（updateNSView）被调用。JS 侧
-            // updateOptions 收到 options 会清掉当前划词工具条；若这里不去重，
-            // 用户按住按钮的瞬间工具条被拆除重建，click 永远无法命中按钮。
-            // JSONSerialization 键序在多次序列化间并不保证一致，必须缓存
-            // 序列化结果本身做幂等判断；页面重载后（世界重置）强制重发。
-            guard json != renderedSelectionOptionsJSON else { return }
-            renderedSelectionOptionsJSON = json
-            let script = """
-            (() => {
-              const options = \(json);
-              if (window.paperRssSelectionAssistant) {
-                window.paperRssSelectionAssistant.updateOptions(options);
-              } else {
-                window.paperRssSelectionOptions = options;
-              }
-              window.paperRssTOCRail?.setRailLabel(options.labels?.tocRailLabel);
-              window.paperRssTranslationPresentation?.setLabel(options.labels?.showOriginal);
-            })();
-            """
+            guard let script = selectionOptions.scriptIfNeeded(
+                generation: currentLoadGeneration,
+                showsExplanation: parent.showsSelectionExplanation,
+                showsAsk: parent.showsSelectionAsk,
+                showsTranslation: parent.showsSelectionTranslation
+            ) else { return }
             webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
         }
 
@@ -6320,6 +6383,7 @@ private struct ArticleHTMLView: NSViewRepresentable {
                 let entryID = navigationLoads.values.first(where: { $0.generation == generation })?.entryID
                     ?? (lastCompletedLoad?.generation == generation ? lastCompletedLoad?.entryID : nil)
                 guard let entryID else { return }
+                lastPaintedGeneration = generation
                 parent.onDocumentPainted(entryID)
                 return
             }
@@ -6562,27 +6626,21 @@ private struct ArticleHTMLView: NSViewRepresentable {
             )
         }
 
-        func synchronizeInteractivity(in webView: WKWebView) {
-            let value = parent.isInteractive ? "true" : "false"
-            let navigationValue = parent.allowsNavigationWhenInactive ? "true" : "false"
-            webView.evaluateJavaScript(
-                """
-                (() => {
-                const becameInteractive = !window.paperRssReaderInteractive && \(value);
-                window.paperRssReaderInteractive = \(value);
-                window.paperRssReaderNavigationEnabled = \(navigationValue);
-                window.paperRssMagazineReturnEnabled = \(parent.showsMagazineReturn ? "true" : "false");
-                window.paperRssTOCRail?.syncReturn?.();
-                if (becameInteractive) window.paperRssRequestVisibleParagraphs?.(\(currentLoadGeneration));
-                })();
-                """,
-                in: nil,
-                in: .defaultClient
-            ) { _ in }
+        private func synchronizeInteractivity(in webView: WKWebView) {
+            guard currentLoadGeneration > 0 else { return }
+            let script = PaperReaderBridge.interactivityScript(
+                generation: currentLoadGeneration, interactive: parent.isInteractive,
+                navigationEnabled: parent.allowsNavigationWhenInactive, magazineReturn: parent.showsMagazineReturn,
+                observesParagraphs: parent.isInteractive && parent.isBilingualMode
+            )
+            guard renderedInteractivityScript != script else { return }
+            renderedInteractivityScript = script
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
         }
 
         func loadIfNeeded(into webView: WKWebView) {
-            if observedLoadSession != parent.loadSession {
+            let sessionChanged = observedLoadSession != parent.loadSession
+            if sessionChanged {
                 observedLoadSession = parent.loadSession
                 failedLoadAttempts.removeAll()
             }
@@ -6591,23 +6649,31 @@ private struct ArticleHTMLView: NSViewRepresentable {
             if loadedDocumentIdentity == parent.entry.id,
                loadedArticle == parent.article,
                let renderSignature = loadedArticleKey {
+                if scheduledNavigationEntryID != nil {
+                    documentRenderTask?.cancel()
+                    documentRenderTask = nil
+                    scheduledNavigationEntryID = nil
+                    scheduledNavigationLoadSession = nil
+                }
                 if failedLoadAttempts[renderSignature, default: 0] >= 2 {
                     parent.onDocumentLoadFailed(parent.entry.id)
                     return
                 }
-                if completedArticleKey == renderSignature {
+                if sessionChanged, completedArticleKey == renderSignature {
                     let entryID = parent.entry.id
                     DispatchQueue.main.async {
                         guard self.parent.entry.id == entryID,
                               self.completedArticleKey == renderSignature else { return }
                         guard self.parent.onDocumentReady(entryID) else { return }
                         self.scrollToTop(in: webView)
+                        if self.lastPaintedGeneration == self.currentLoadGeneration {
+                            self.parent.onDocumentPainted(entryID)
+                        }
                     }
                 }
-                synchronizeContentTopInset(in: webView)
                 if parent.isInteractive {
+                    synchronizeDocumentMetrics(in: webView)
                     synchronizeTranslations(in: webView)
-                    synchronizeSelectionOptions(in: webView)
                 }
                 return
             }
@@ -6628,6 +6694,8 @@ private struct ArticleHTMLView: NSViewRepresentable {
             guard scheduledNavigationEntryID == entryID,
                   parent.entry.id == entryID else { return }
             let loadSession = parent.loadSession
+            let appearance = parent.readerAppearance
+            let appearanceMode = parent.readerAppearanceMode
             let initialTranslationState = translationState()
             let headerHTML = PaperReaderHeaderBuilder.headerHTML(
                 entry: parent.entry,
@@ -6648,17 +6716,17 @@ private struct ArticleHTMLView: NSViewRepresentable {
             let topInset = Double(parent.contentTopInset)
             let fontSize = parent.fontSize
             let styleCSS = paperArticleStyle + ReaderTranslationPresentation.style + readerAppearanceStyle(
-                parent.readerAppearance,
-                mode: parent.readerAppearanceMode
+                appearance, mode: appearanceMode
             )
-            let rootClassName = "paper-scheme-"
-                + parent.readerAppearance.palette(for: parent.readerAppearanceMode).colorScheme.rawValue
+            let rootClassName = "paper-scheme-" + appearance.palette(for: appearanceMode).colorScheme.rawValue
             ArticleSwitchTrace.mark("document render queued", entryID: entryID)
+            let generation = currentLoadGeneration + 1
             let renderTask = Task.detached(priority: .userInitiated) { () -> ReaderDocument? in
                 guard !Task.isCancelled else { return nil }
                 return ReaderDocumentRenderer.renderDocument(
                     article: article,
                     documentIdentity: entryID,
+                    loadGeneration: generation,
                     translations: translations,
                     pendingTranslationIDs: pendingIDs,
                     headerHTML: headerHTML,
@@ -6670,8 +6738,8 @@ private struct ArticleHTMLView: NSViewRepresentable {
             }
             documentRenderTask = renderTask
             Task { @MainActor [weak self, weak webView] in
-                guard let document = await renderTask.value,
-                      let self, let webView,
+                guard let document = await renderTask.value, !renderTask.isCancelled,
+                      let self, let webView, self.currentLoadGeneration + 1 == generation,
                       self.scheduledNavigationEntryID == entryID,
                       self.scheduledNavigationLoadSession == loadSession,
                       self.parent.entry.id == entryID,
@@ -6679,6 +6747,12 @@ private struct ArticleHTMLView: NSViewRepresentable {
                 self.scheduledNavigationEntryID = nil
                 self.scheduledNavigationLoadSession = nil
                 self.documentRenderTask = nil
+                // 仅在提交导航时登记 HTML 中的排版，丢弃的中途渲染不得覆盖当前文档的状态。
+                self.renderedTopInset = max(0, CGFloat(topInset))
+                self.renderedFontSize = fontSize
+                self.renderedReaderAppearance = appearance
+                self.renderedReaderAppearanceMode = appearanceMode
+                self.renderedTranslationPreferences = nil
                 ArticleSwitchTrace.mark("document assembled", entryID: entryID)
                 self.commitDocumentLoad(document, article: article,
                                         initialTranslationState: initialTranslationState,
@@ -6694,7 +6768,6 @@ private struct ArticleHTMLView: NSViewRepresentable {
             in webView: WKWebView
         ) {
             renderedSummarySignature = nil
-            renderedSelectionOptionsJSON = nil
             imageInversionKey = nil
             imageInversionTask?.cancel()
             imageInversionTask = nil
@@ -6709,11 +6782,7 @@ private struct ArticleHTMLView: NSViewRepresentable {
             currentLoadGeneration += 1
             startImageInversionAnalysisIfNeeded()
             let generation = currentLoadGeneration
-            let html = document.html.replacingOccurrences(
-                of: "<head>",
-                with: "<head><meta name=\"paper-rss-load-generation\" content=\"\(generation)\"><meta name=\"paper-rss-document-identity\" content=\"\(entryID.htmlEscaped)\">"
-            )
-            if let navigation = webView.loadHTMLString(html, baseURL: document.baseURL) {
+            if let navigation = webView.loadHTMLString(document.html, baseURL: document.baseURL) {
                 navigationLoads[ObjectIdentifier(navigation)] = (
                     entryID: entryID,
                     signature: document.renderSignature,
@@ -6728,7 +6797,6 @@ private struct ArticleHTMLView: NSViewRepresentable {
                 )
             }
             ArticleSwitchTrace.mark("webview navigation started", entryID: entryID)
-            synchronizeSelectionOptions(in: webView)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -6752,7 +6820,7 @@ private struct ArticleHTMLView: NSViewRepresentable {
                 self.failedLoadAttempts.removeValue(forKey: load.signature)
                 self.synchronizeReaderAppearance(in: webView, force: true)
                 self.synchronizeAudioWave(in: webView, level: self.parent.outputVolume.level, force: true)
-                self.synchronizeShortcutBindings(in: webView, force: true)
+                self.synchronizeShortcutBindings(in: webView)
                 self.synchronizeTranslations(in: webView)
                 self.injectMathJaxRuntimeIfNeeded(in: webView)
                 self.injectCodeHighlightingIfNeeded(in: webView)
@@ -6766,7 +6834,8 @@ private struct ArticleHTMLView: NSViewRepresentable {
                     scrollView.reflectScrolledClipView(scrollView.contentView)
                     self.parent.onScrollOffsetChange(max(0, offset))
                 }
-                self.synchronizeContentTopInset(in: webView)
+                self.synchronizeDocumentMetrics(in: webView)
+                self.renderedInteractivityScript = nil
                 self.synchronizeInteractivity(in: webView)
             }
         }
@@ -6838,16 +6907,15 @@ private struct ArticleHTMLView: NSViewRepresentable {
             }
         }
 
-        private func synchronizeContentTopInset(in webView: WKWebView) {
+        private func synchronizeDocumentMetrics(in webView: WKWebView) {
             let inset = max(0, parent.contentTopInset)
-            Task { @MainActor in
-                _ = try? await webView.callAsyncJavaScript(
-                    "document.documentElement.style.setProperty('--paper-reader-top-inset', inset + 'px')",
-                    arguments: ["inset": inset],
-                    in: nil,
-                    contentWorld: .defaultClient
-                )
-            }
+            guard renderedTopInset != inset || renderedFontSize != parent.fontSize else { return }
+            renderedTopInset = inset
+            renderedFontSize = parent.fontSize
+            webView.evaluateJavaScript("""
+            document.documentElement.style.setProperty('--paper-reader-top-inset', '\(inset)px');
+            document.documentElement.style.setProperty('--paper-font-size', '\(parent.fontSize)px');
+            """)
         }
 
         private func synchronizeTranslations(in webView: WKWebView) {
@@ -6895,6 +6963,10 @@ private struct ArticleHTMLView: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
             if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                guard parent.isInteractive else {
+                    decisionHandler(.cancel)
+                    return
+                }
                 if PaperReaderBridge.isSameDocumentAnchor(url, baseURL: parent.baseURL) {
                     decisionHandler(.allow)
                     return
@@ -7047,10 +7119,8 @@ private struct ArticleHTMLView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.loadIfNeeded(into: webView)
-        context.coordinator.synchronizeInteractivity(in: webView)
-        context.coordinator.synchronizeReaderAppearance(in: webView)
-        webView.evaluateJavaScript("document.documentElement.style.setProperty('--paper-font-size', '\(fontSize)px')")
         guard isInteractive else { return }
+        context.coordinator.synchronizeReaderAppearance(in: webView)
         context.coordinator.synchronizeSummaryCard(in: webView)
         context.coordinator.synchronizeSelectionOptions(in: webView)
         context.coordinator.restoreSelectionAnnotations(in: webView)
@@ -7120,7 +7190,10 @@ private struct ArticleHTMLView: UIViewRepresentable {
         private var renderedTranslationPreferences: TranslationPreferences?
         private var renderedReaderAppearance: ReaderAppearance?
         private var renderedReaderAppearanceMode: ReaderAppearanceMode?
-        private var renderedSelectionOptionsJSON: String?
+        private var selectionOptions = PaperReaderBridge.SelectionOptionsCache()
+        private var renderedInteractivityScript: String?
+        private var renderedTopInset: CGFloat?
+        private var renderedFontSize: Int?
         private struct SummaryRenderSignature: Equatable {
             let content: String
             let isExpanded: Bool
@@ -7144,11 +7217,11 @@ private struct ArticleHTMLView: UIViewRepresentable {
         }
 
         func synchronizeReaderAppearance(in webView: WKWebView, force: Bool = false) {
-            guard force || renderedReaderAppearance != parent.readerAppearance ||
-                    renderedReaderAppearanceMode != parent.readerAppearanceMode ||
-                    renderedTranslationPreferences != parent.translationPreferences else { return }
-            let typographyChanged = force || renderedReaderAppearance != parent.readerAppearance
-            renderedTranslationPreferences = parent.translationPreferences
+            let typographyChanged = renderedReaderAppearance != parent.readerAppearance
+            let appearanceChanged = typographyChanged || renderedReaderAppearanceMode != parent.readerAppearanceMode
+            let needsTranslationStyle = parent.isBilingualMode && renderedTranslationPreferences != parent.translationPreferences
+            guard appearanceChanged || needsTranslationStyle else { return }
+            renderedTranslationPreferences = parent.isBilingualMode ? parent.translationPreferences : nil
             renderedReaderAppearance = parent.readerAppearance
             renderedReaderAppearanceMode = parent.readerAppearanceMode
             let preferences = parent.translationPreferences
@@ -7156,11 +7229,12 @@ private struct ArticleHTMLView: UIViewRepresentable {
                 palette: parent.readerAppearance.palette(for: parent.readerAppearanceMode),
                 mode: parent.readerAppearanceMode
             )
-            let appearanceScript = readerAppearanceJavaScript(parent.readerAppearance, mode: parent.readerAppearanceMode)
+            let appearanceScript = appearanceChanged
+                ? readerAppearanceJavaScript(parent.readerAppearance, mode: parent.readerAppearanceMode) : ""
             Task { @MainActor in
                 _ = try? await webView.callAsyncJavaScript(
                     ReaderTranslationPresentation.bootstrapScript + """
-                    const anchor = Array.from(document.querySelectorAll('[data-paper-rss-id]'))
+                    const anchor = \(force) ? null : Array.from(document.querySelectorAll('[data-paper-rss-id]'))
                       .find(node => node.getBoundingClientRect().bottom > 0);
                     const before = anchor?.getBoundingClientRect().top;
                     \(appearanceScript)
@@ -7172,7 +7246,7 @@ private struct ArticleHTMLView: UIViewRepresentable {
                     contentWorld: .defaultClient
                 )
             }
-            synchronizeImageInversion(in: webView)
+            if !force { synchronizeImageInversion(in: webView) }
         }
 
         func synchronizeSummaryCard(in webView: WKWebView) {
@@ -7282,31 +7356,12 @@ private struct ArticleHTMLView: UIViewRepresentable {
         }
 
         func synchronizeSelectionOptions(in webView: WKWebView) {
-            let showsExplanation = parent.showsSelectionExplanation
-            let showsAsk = parent.showsSelectionAsk
-            let showsTranslation = parent.showsSelectionTranslation
-            let options: [String: Any] = [
-                "showsExplanation": showsExplanation,
-                "showsAsk": showsAsk,
-                "showsTranslation": showsTranslation,
-                "labels": PaperReaderBridge.localizedSelectionLabels
-            ]
-            guard let data = try? JSONSerialization.data(withJSONObject: options),
-                  let json = String(data: data, encoding: .utf8) else { return }
-            // 与 macOS 协调器一致：同一份 options 不重复下发，避免 SwiftUI
-            // 每次更新都触发 JS 侧拆除重建划词工具条（详见 macOS 侧注释）。
-            guard json != renderedSelectionOptionsJSON else { return }
-            renderedSelectionOptionsJSON = json
-            let script = """
-            (() => {
-              const options = \(json);
-              if (window.paperRssSelectionAssistant) {
-                window.paperRssSelectionAssistant.updateOptions(options);
-              } else {
-                window.paperRssSelectionOptions = options;
-              }
-            })();
-            """
+            guard let script = selectionOptions.scriptIfNeeded(
+                generation: currentLoadGeneration,
+                showsExplanation: parent.showsSelectionExplanation,
+                showsAsk: parent.showsSelectionAsk,
+                showsTranslation: parent.showsSelectionTranslation
+            ) else { return }
             webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
         }
 
@@ -7543,27 +7598,21 @@ private struct ArticleHTMLView: UIViewRepresentable {
             )
         }
 
-        func synchronizeInteractivity(in webView: WKWebView) {
-            let value = parent.isInteractive ? "true" : "false"
-            let navigationValue = parent.allowsNavigationWhenInactive ? "true" : "false"
-            webView.evaluateJavaScript(
-                """
-                (() => {
-                const becameInteractive = !window.paperRssReaderInteractive && \(value);
-                window.paperRssReaderInteractive = \(value);
-                window.paperRssReaderNavigationEnabled = \(navigationValue);
-                window.paperRssMagazineReturnEnabled = \(parent.showsMagazineReturn ? "true" : "false");
-                window.paperRssTOCRail?.syncReturn?.();
-                if (becameInteractive) window.paperRssRequestVisibleParagraphs?.(\(currentLoadGeneration));
-                })();
-                """,
-                in: nil,
-                in: .defaultClient
-            ) { _ in }
+        private func synchronizeInteractivity(in webView: WKWebView) {
+            guard currentLoadGeneration > 0 else { return }
+            let script = PaperReaderBridge.interactivityScript(
+                generation: currentLoadGeneration, interactive: parent.isInteractive,
+                navigationEnabled: parent.allowsNavigationWhenInactive, magazineReturn: parent.showsMagazineReturn,
+                observesParagraphs: parent.isInteractive && parent.isBilingualMode
+            )
+            guard renderedInteractivityScript != script else { return }
+            renderedInteractivityScript = script
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
         }
 
         func loadIfNeeded(into webView: WKWebView) {
-            if observedLoadSession != parent.loadSession {
+            let sessionChanged = observedLoadSession != parent.loadSession
+            if sessionChanged {
                 observedLoadSession = parent.loadSession
                 failedLoadAttempts.removeAll()
             }
@@ -7576,7 +7625,7 @@ private struct ArticleHTMLView: UIViewRepresentable {
                     parent.onDocumentLoadFailed(parent.entry.id)
                     return
                 }
-                if completedArticleKey == renderSignature {
+                if sessionChanged, completedArticleKey == renderSignature {
                     let entryID = parent.entry.id
                     DispatchQueue.main.async {
                         guard self.parent.entry.id == entryID,
@@ -7585,10 +7634,9 @@ private struct ArticleHTMLView: UIViewRepresentable {
                         self.scrollToTop(in: webView)
                     }
                 }
-                synchronizeContentTopInset(in: webView)
                 if parent.isInteractive {
+                    synchronizeDocumentMetrics(in: webView)
                     synchronizeTranslations(in: webView)
-                    synchronizeSelectionOptions(in: webView)
                 }
                 return
             }
@@ -7606,6 +7654,12 @@ private struct ArticleHTMLView: UIViewRepresentable {
             guard scheduledNavigationEntryID == entryID,
                   parent.entry.id == entryID else { return }
             scheduledNavigationEntryID = nil
+            // 初始排版已经写进 HTML；后续只对实际变化做增量同步。
+            renderedTopInset = max(0, parent.contentTopInset)
+            renderedFontSize = parent.fontSize
+            renderedReaderAppearance = parent.readerAppearance
+            renderedReaderAppearanceMode = parent.readerAppearanceMode
+            renderedTranslationPreferences = nil
             let initialTranslationState = translationState()
             let headerHTML = PaperReaderHeaderBuilder.headerHTML(
                 entry: parent.entry,
@@ -7623,6 +7677,7 @@ private struct ArticleHTMLView: UIViewRepresentable {
             let document = ReaderDocumentRenderer.renderDocument(
                 article: parent.article,
                 documentIdentity: parent.entry.id,
+                loadGeneration: currentLoadGeneration + 1,
                 translations: parent.inlineTranslations,
                 pendingTranslationIDs: parent.isBilingualMode ? parent.pendingTranslationIDs : [],
                 headerHTML: headerHTML,
@@ -7636,7 +7691,6 @@ private struct ArticleHTMLView: UIViewRepresentable {
                     + parent.readerAppearance.palette(for: parent.readerAppearanceMode).colorScheme.rawValue
             )
             renderedSummarySignature = nil
-            renderedSelectionOptionsJSON = nil
             imageInversionKey = nil
             imageInversionTask?.cancel()
             imageInversionTask = nil
@@ -7651,11 +7705,7 @@ private struct ArticleHTMLView: UIViewRepresentable {
             currentLoadGeneration += 1
             startImageInversionAnalysisIfNeeded()
             let generation = currentLoadGeneration
-            let html = document.html.replacingOccurrences(
-                of: "<head>",
-                with: "<head><meta name=\"paper-rss-load-generation\" content=\"\(generation)\"><meta name=\"paper-rss-document-identity\" content=\"\(parent.entry.id.htmlEscaped)\">"
-            )
-            if let navigation = webView.loadHTMLString(html, baseURL: document.baseURL) {
+            if let navigation = webView.loadHTMLString(document.html, baseURL: document.baseURL) {
                 navigationLoads[ObjectIdentifier(navigation)] = (
                     entryID: parent.entry.id,
                     signature: document.renderSignature,
@@ -7669,7 +7719,6 @@ private struct ArticleHTMLView: UIViewRepresentable {
                     in: webView
                 )
             }
-            synchronizeSelectionOptions(in: webView)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -7705,7 +7754,8 @@ private struct ArticleHTMLView: UIViewRepresentable {
                         max(0, offset.y + webView.scrollView.adjustedContentInset.top)
                     )
                 }
-                self.synchronizeContentTopInset(in: webView)
+                self.synchronizeDocumentMetrics(in: webView)
+                self.renderedInteractivityScript = nil
                 self.synchronizeInteractivity(in: webView)
             }
         }
@@ -7775,16 +7825,15 @@ private struct ArticleHTMLView: UIViewRepresentable {
             }
         }
 
-        private func synchronizeContentTopInset(in webView: WKWebView) {
+        private func synchronizeDocumentMetrics(in webView: WKWebView) {
             let inset = max(0, parent.contentTopInset)
-            Task { @MainActor in
-                _ = try? await webView.callAsyncJavaScript(
-                    "document.documentElement.style.setProperty('--paper-reader-top-inset', inset + 'px')",
-                    arguments: ["inset": inset],
-                    in: nil,
-                    contentWorld: .defaultClient
-                )
-            }
+            guard renderedTopInset != inset || renderedFontSize != parent.fontSize else { return }
+            renderedTopInset = inset
+            renderedFontSize = parent.fontSize
+            webView.evaluateJavaScript("""
+            document.documentElement.style.setProperty('--paper-reader-top-inset', '\(inset)px');
+            document.documentElement.style.setProperty('--paper-font-size', '\(parent.fontSize)px');
+            """)
         }
 
         private func synchronizeTranslations(in webView: WKWebView) {
@@ -7832,6 +7881,10 @@ private struct ArticleHTMLView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
             if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                guard parent.isInteractive else {
+                    decisionHandler(.cancel)
+                    return
+                }
                 if PaperReaderBridge.isSameDocumentAnchor(url, baseURL: parent.baseURL) {
                     decisionHandler(.allow)
                     return

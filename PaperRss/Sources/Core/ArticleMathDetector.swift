@@ -16,11 +16,15 @@ public enum ArticleMathDetector: Sendable {
     private static let tokenSuffix = "-->"
     private static let tokenPattern = "(?is)<!--PAPERRSS_MATH_TOKEN_\\d+-->"
 
+    private static func hasTeXDelimiter(in text: String) -> Bool {
+        text.utf8.contains(UInt8(ascii: "$")) || text.utf8.contains(UInt8(ascii: "\\"))
+    }
+
     /// 将文本中的 TeX 公式（$$...$$, \[...\], \(...\), $...$）替换为安全占位符，
     /// 避免下游 markdown 解析器把公式内部的 *、_、\、{} 误识别为强调或转义。
     /// 单美元公式沿用 containsMath 的货币误报过滤。
     public static func shieldFormulas(in text: String) -> FormulaShieldResult {
-        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else {
+        guard hasTeXDelimiter(in: text) else {
             return FormulaShieldResult(shieldedText: text, tokens: [])
         }
 
@@ -120,9 +124,12 @@ public enum ArticleMathDetector: Sendable {
         return text.range(of: tokenPattern, options: .regularExpression) != nil
     }
 
+    private static let mathML = try! NSRegularExpression(pattern: #"(?i)<math\b"#)
+
     /// 识别文本或 HTML 中是否包含真正的数学公式
     public static func containsMath(in content: String) -> Bool {
-        guard !content.isEmpty else { return false }
+        guard hasTeXDelimiter(in: content)
+                || mathML.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)) != nil else { return false }
 
         // 1. 过滤掉 <pre><code> 和 <code> 代码块内容，避免误判 shell 变量（如 $PATH）
         let sanitized = content
@@ -130,7 +137,7 @@ public enum ArticleMathDetector: Sendable {
             .replacingOccurrences(of: "(?is)<code\\b[^>]*>.*?</code>", with: " ", options: .regularExpression)
 
         // 2. 检查 MathML 标签
-        if sanitized.range(of: "(?is)<math\\b", options: .regularExpression) != nil {
+        if mathML.firstMatch(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized)) != nil {
             return true
         }
 
@@ -174,7 +181,7 @@ public enum ArticleMathDetector: Sendable {
     /// 检测普通 TeX 定界符内部是否被插入 HTML 标签。MathJax 的 TeX 输入要求
     /// 定界符与公式文本处于同一文本结构；除换行标签和注释外的 HTML 会切断公式。
     public static func containsUnsupportedMarkupInsideFormula(in content: String) -> Bool {
-        guard !content.isEmpty else { return false }
+        guard hasTeXDelimiter(in: content) else { return false }
 
         let blockPatterns = [
             #"(?s)\$\$.*?\$\$"#,

@@ -148,7 +148,11 @@ public final class AppStore: ObservableObject {
 
     /// 进程内已准备正文 LRU 缓存：命中时 Reader 可跳过 prepare 管线即时换页。
     public private(set) var preparedArticleMemoryCache = PreparedArticleMemoryCache()
+    public static let readerPrefetchLimit = 4
     private var neighborPrefetchTask: Task<Void, Never>?
+    private var prefetchingArticleIDs = Set<String>()
+    private var pendingSelection: (id: String, fingerprint: String, generation: Int,
+                                   work: Task<ArticlePreparationResult, Never>)?
     private var sidebarCountsRefreshTask: Task<Void, Never>?
     private var sidebarCountsRefreshGeneration: UInt64 = 0
 
@@ -561,7 +565,8 @@ public final class AppStore: ObservableObject {
         pageLoader: (any ArticlePageLoading)? = nil,
         aiModelPort: (any AIModelPort)? = nil,
         articleFetchPreferences: UserDefaults? = nil,
-        thumbnailStore: ArticleThumbnailStore = ArticleThumbnailStore()
+        thumbnailStore: ArticleThumbnailStore = ArticleThumbnailStore(),
+        refreshOnLaunch: Bool? = nil
     ) {
         let actualFetcher: @Sendable (Feed, Bool) async throws -> FeedFetchResult
         if let customFeedFetcher {
@@ -625,7 +630,7 @@ public final class AppStore: ObservableObject {
 
         let preferences = UserDefaults.standard
         refreshInterval = FeedRefreshInterval(rawValue: preferences.string(forKey: PreferenceKey.refreshInterval) ?? "") ?? .twoHours
-        refreshOnLaunch = preferences.object(forKey: PreferenceKey.refreshOnLaunch) as? Bool ?? true
+        self.refreshOnLaunch = refreshOnLaunch ?? (preferences.object(forKey: PreferenceKey.refreshOnLaunch) as? Bool) ?? true
         let rawTheme = preferences.string(forKey: PreferenceKey.appTheme) ?? ""
         appTheme = AppTheme(rawValue: rawTheme) ?? .system
         readerAppearance = Self.loadReaderAppearance(from: preferences)
@@ -2599,8 +2604,9 @@ public final class AppStore: ObservableObject {
             )) ?? sidebarCounts
         } else {
             sidebarCountsRefreshTask = Task { @MainActor [weak self] in
-                // A burst of selections only needs the final count snapshot.
-                try? await Task.sleep(for: .milliseconds(16))
+                // The row and database already reflect the read. Coalesce the sidebar
+                // aggregate outside the initial navigation and layout of the new page.
+                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled, let self else { return }
                 let startOfDay = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
                 let counts = try? await self.localProvider.timelineQueryService.fetchSidebarCountsAsync(
@@ -3032,6 +3038,30 @@ public final class AppStore: ObservableObject {
         await prepareArticleResult(for: entry, policy: policy).prepared
     }
 
+    /// Overlap local work with the split view's selection update. The work has
+    /// no side effects. Only the matching reader can consume it and write caches.
+    public func beginReaderSelection(_ id: String) {
+        pendingSelection?.work.cancel()
+        pendingSelection = nil
+        guard !preparedArticleMemoryCache.contains(id), let entry = entry(id: id) else { return }
+        let generation = preparedArticleMemoryCache.generation
+        let policy: ArticlePreparationPolicy = automaticallyFetchArticleContent ? .initialDisplay : .storedContent
+        let feed = feed(for: entry)
+        let work = Task.detached(priority: .userInitiated) { [localProvider, autoTranslationRepository, preparationEngine] in
+            // Superseded selections can still be queued on the executor. Do not
+            // read the database or parse those articles just to discard them.
+            guard !Task.isCancelled else {
+                return ArticlePreparationResult(
+                    prepared: PreparedArticle(text: "", html: "", imageURLs: [], baseURL: entry.url, source: .fallback),
+                    updatedCache: nil, cacheState: .staleFallback, isProvisionalLocal: true
+                )
+            }
+            return await Self.prepareFromStorage(entry: entry, feed: feed, policy: policy,
+                provider: localProvider, translations: autoTranslationRepository, engine: preparationEngine)
+        }
+        pendingSelection = (id, PreparedArticleMemoryCache.contentFingerprint(for: entry), generation, work)
+    }
+
     /// 先准备当前已有内容。此入口不等待网页，也不会通知阅读器重载自身。
     public func prepareInitialArticle(for entry: Entry) async -> ArticlePreparationResult {
         await prepareArticleResult(for: entry, policy: .initialDisplay)
@@ -3063,26 +3093,28 @@ public final class AppStore: ObservableObject {
         let allowsAutomaticFetch = automaticallyFetchArticleContent
         let effectivePolicy: ArticlePreparationPolicy = allowsAutomaticFetch ? policy : .storedContent
         let fingerprint = PreparedArticleMemoryCache.contentFingerprint(for: entry)
+        let pending = policy == .initialDisplay && pendingSelection?.id == entry.id ? pendingSelection : nil
+        if pending != nil { pendingSelection = nil }
         if usesMemoryCache,
            let memoized = preparedArticleMemoryCache.article(for: entry.id, contentFingerprint: fingerprint) {
+            pending?.work.cancel()
             return ArticlePreparationResult(prepared: memoized, updatedCache: nil, cacheState: .current)
         }
-        // 注：预取与阅读加载可能对同一 entry 并发准备（罕见且良性，后写者胜出）。
-        // 刻意不做共享去重任务：非结构化 Task 会切断视图
-        // .task(id:) 的取消传播，导致快速切换无法中止在途网络请求。
-        // 内容一致性仅对缓存命中/全文 Feed 成立：摘要 Feed 的 localOnly 预取
-        // 产出纯 Feed 摘要，与前台（含网页抓取）结果不同——该差异由下方
-        // isProvisionalPrefetch 门禁拦截，禁止降级内容进入内存缓存。
         let generationAtStart = preparedArticleMemoryCache.generation
-        let cached = try? localProvider.fetchCache(entryID: entry.id)
-        let feed = self.feed(for: entry)
-        let result = await preparationEngine.prepare(
-            entry: entry,
-            cached: cached,
-            feed: feed,
-            policy: effectivePolicy,
-            feedLanguageHints: (try? autoTranslationRepository.languageHints(entry: entry)) ?? []
-        )
+        let result: ArticlePreparationResult
+        if let pending, pending.generation == generationAtStart, pending.fingerprint == fingerprint {
+            result = await withTaskCancellationHandler {
+                await pending.work.value
+            } onCancel: {
+                pending.work.cancel()
+            }
+        } else {
+            pending?.work.cancel()
+            result = await Self.prepareFromStorage(
+                entry: entry, feed: feed(for: entry), policy: effectivePolicy,
+                provider: localProvider, translations: autoTranslationRepository, engine: preparationEngine
+            )
+        }
         // A cancelled selection does not need a reader document, even if the
         // engine produced local fallback content while cancelling its request.
         guard !Task.isCancelled else {
@@ -3097,14 +3129,7 @@ public final class AppStore: ObservableObject {
                 for: entry, policy: policy, usesMemoryCache: usesMemoryCache
             )
         }
-        let prepared = await Task.detached(priority: .userInitiated) {
-            result.prepared.preparedForReader(title: entry.title)
-        }.value
-        if allowsAutomaticFetch != automaticallyFetchArticleContent {
-            return await prepareArticleResult(
-                for: entry, policy: policy, usesMemoryCache: usesMemoryCache
-            )
-        }
+        let prepared = result.prepared
         // Settings changes, a manual refetch, or an invalidation during CPU work
         // must not write an older article back to either cache.
         guard !Task.isCancelled,
@@ -3154,6 +3179,19 @@ public final class AppStore: ObservableObject {
         )
     }
 
+    // 数据库读取与段落索引在通用执行器完成。保留调用任务的优先级和取消状态，
+    // 避免预取挤占主线程或在切换后另起高优先级的索引任务。
+    private nonisolated static func prepareFromStorage(
+        entry: Entry, feed: Feed?, policy: ArticlePreparationPolicy,
+        provider: LocalAccountProvider, translations: AutoTranslationRepository, engine: ArticlePreparationEngine
+    ) async -> ArticlePreparationResult {
+        let cached = try? provider.fetchCache(entryID: entry.id)
+        let hints = (try? translations.languageHints(entry: entry)) ?? []
+        let result = await engine.prepare(entry: entry, cached: cached, feed: feed, policy: policy, feedLanguageHints: hints)
+        guard !Task.isCancelled else { return result }
+        return result.indexedForReader(title: entry.title)
+    }
+
     /// 内存中是否已有该条目可立即展示的准备结果（仅查进程内缓存，不触发任何 IO）。
     public func memoizedPreparedArticle(for entry: Entry) -> PreparedArticle? {
         preparedArticleMemoryCache.article(
@@ -3162,7 +3200,22 @@ public final class AppStore: ObservableObject {
         )
     }
 
-    /// 阅读稳定后预取相邻文章，使顺序阅读的 Space/nn/bb 始终命中内存缓存。
+    /// 仅在视口稳定后调用。与相邻预取共享去重和现有 LRU，不抓网页、不写缓存、不改已读。
+    public func prefetchReaderArticles(entryIDs: [String]) async {
+        for id in entryIDs.prefix(Self.readerPrefetchLimit) {
+            guard !Task.isCancelled else { return }
+            guard pendingSelection?.id != id, !preparedArticleMemoryCache.contains(id),
+                  prefetchingArticleIDs.insert(id).inserted else { continue }
+            defer { prefetchingArticleIDs.remove(id) }
+            let generation = preparedArticleMemoryCache.generation
+            guard let neighbor = try? await localProvider.articleRepository.fetchEntry(id: id),
+                  !Task.isCancelled, pendingSelection?.id != id, generation == preparedArticleMemoryCache.generation,
+                  !preparedArticleMemoryCache.contains(id) else { continue }
+            _ = await prepareArticle(for: neighbor, policy: .localOnly)
+        }
+    }
+
+    /// 阅读稳定后预取相邻文章，提高顺序阅读的 Space/nn/bb 内存命中率。
     /// 单飞任务：新的选择会取消上一次未开始的预取；已缓存的邻居零开销跳过；
     /// 预取内部尊重取消标记，不会在用户快速连续切换时堆积网络请求。
     public func scheduleNeighborPrefetch(
@@ -3174,8 +3227,8 @@ public final class AppStore: ObservableObject {
         loadedPreviousID: String? = nil
     ) {
         neighborPrefetchTask?.cancel()
-        neighborPrefetchTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
+        neighborPrefetchTask = Task(priority: .utility) { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self else { return }
             let directions: [AdjacentTimelineDirection] = [.next, .previous]
             for direction in directions {
@@ -3197,11 +3250,8 @@ public final class AppStore: ObservableObject {
                         retainingIDs: retainingIDs
                     )?.id
                 }
-                guard !Task.isCancelled,
-                      let neighborID,
-                      !self.preparedArticleMemoryCache.contains(neighborID),
-                      let neighbor = self.entry(id: neighborID) else { continue }
-                _ = await self.prepareArticle(for: neighbor, policy: .localOnly)
+                guard !Task.isCancelled, let neighborID else { continue }
+                await self.prefetchReaderArticles(entryIDs: [neighborID])
             }
         }
     }
@@ -3573,6 +3623,7 @@ public final class AppStore: ObservableObject {
     }
 
     public func dismissError() {
+        guard lastError != nil else { return }
         lastError = nil
     }
 
@@ -4645,6 +4696,8 @@ public final class AppStore: ObservableObject {
 
     public func setAutomaticallyFetchArticleContent(_ enabled: Bool) {
         guard automaticallyFetchArticleContent != enabled else { return }
+        pendingSelection?.work.cancel()
+        pendingSelection = nil
         neighborPrefetchTask?.cancel()
         preparedArticleMemoryCache.removeAll()
         automaticallyFetchArticleContent = enabled

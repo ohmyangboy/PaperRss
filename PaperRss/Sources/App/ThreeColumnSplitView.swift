@@ -587,12 +587,14 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
             // 容器被工具栏固定宽度约束，宿主 fittingSize 会被当前宽度钳制；
             // intrinsicContentSize 反映 SwiftUI 内容理想尺寸，不受容器约束影响。
             let intrinsic = host.intrinsicContentSize
-            let fitting = host.fittingSize
+            // fittingSize 会同步跑一遍布局。只有宿主还拿不到理想尺寸时才需要它。
+            let fitting = intrinsic.width > 0 && intrinsic.height > 0 ? .zero : host.fittingSize
             let width = intrinsic.width > 0 ? intrinsic.width : (fitting.width > 0 ? fitting.width : 140)
             let contentHeight = intrinsic.height > 0 ? intrinsic.height : fitting.height
             let height = readerCapsuleHeight(for: contentHeight)
             let sizingView = readerCapsuleMaterialContainer ?? host
-            sizingView.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            let frame = NSRect(x: 0, y: 0, width: width, height: height)
+            if sizingView.frame != frame { sizingView.frame = frame }
             if abs((readerCapsuleWidthConstraint?.constant ?? 0) - width) > 0.5 {
                 readerCapsuleWidthConstraint?.constant = width
             }
@@ -1626,7 +1628,10 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
             // 工具栏属于中间栏/阅读区的视觉 chrome。Geek 主题即使在“浅色模式”
             // 下仍然使用深色阅读表面，因此这里必须跟随实际 palette，而不能只看
             // AppTheme，否则 NSToolbar 的 labelColor 会以黑色压在深色背景上。
-            window.appearance = chromeAppearance
+            // 即使赋相同外观，AppKit 也会通知三栏的所有宿主重算环境和布局。
+            if window.appearance?.name != chromeAppearance?.name {
+                window.appearance = chromeAppearance
+            }
             if #available(macOS 26.0, *) {
                 applyLiquidGlassWindowChrome(window)
             } else {
@@ -1637,8 +1642,10 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
             // (约 1pt 宽,位于列表栏与阅读器栏之间)直接透出窗口背后的内容,
             // 在阅读器左缘形成一条可见缝隙。三个栏目的 PaperSurface 已覆盖
             // 全部内容区域,这里用纸张色填满分割线即可;动态颜色跟随明暗外观切换。
-            window.backgroundColor = chromeBackgroundColor
-            window.isOpaque = true
+            if window.backgroundColor != chromeBackgroundColor {
+                window.backgroundColor = chromeBackgroundColor
+            }
+            if !window.isOpaque { window.isOpaque = true }
         }
 
         fileprivate func syncAppearance() {
@@ -1686,15 +1693,15 @@ final class ThreeColumnSplitViewCoordinator: NSObject, NSToolbarDelegate {
         /// 保留标题栏/工具栏的原生材质（NSVisualEffectView）：它是顶部导航
         /// 唯一能随滚动内容实时模糊的原生来源；隐去后内容会直接穿透，nav 失去毛玻璃观感。
         private func applyLiquidGlassWindowChrome(_ window: NSWindow) {
-            window.titlebarAppearsTransparent = true
-            window.titlebarSeparatorStyle = .none
+            if !window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = true }
+            if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
         }
 
         /// macOS 14–25 没有逐控件 Liquid Glass。顶部 navbar 不使用系统整栏
         /// 灰色材质，改为透出窗口的 Paper 页面色，保持三栏纸张背景连续。
         private func applyLegacyPaperNavbarChrome(_ window: NSWindow) {
-            window.titlebarAppearsTransparent = true
-            window.titlebarSeparatorStyle = .none
+            if !window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = true }
+            if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
         }
 
         /// 找出主窗口的全屏工具栏辅助窗口。

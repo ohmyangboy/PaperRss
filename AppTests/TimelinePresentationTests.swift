@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import SwiftUI
 import AppKit
 @testable import PaperRssDesktop
@@ -6,6 +7,35 @@ import PaperRssCore
 
 @MainActor
 final class TimelinePresentationTests: XCTestCase {
+    func testReaderSelectionOnlyInvalidatesSidebarWhenItsContentChanges() throws {
+        let feed = Feed(title: "Local", feedURL: URL(string: "fixture:local.xml")!)
+        let article = Entry(id: "first", feedID: feed.id, title: "First")
+        let store = AppStore(testDatabase: AppDatabase(feeds: [feed], entries: [article],
+            articleCaches: [:], readingStates: [:], artifacts: [], llmConfiguration: .default))
+        let navigation = AppNavigationModel()
+        func inputs(_ selection: SidebarSelection = .today, group: Set<SidebarSelection> = []) -> SidebarInputs {
+            SidebarInputs(store: store, selection: selection, selectedFeedIDs: [], unreadGroups: group, timelineStyle: .list)
+        }
+        let initial = inputs()
+        var broadcasts = 0
+        let token = store.objectWillChange.merge(with: navigation.objectWillChange).sink { broadcasts += 1 }
+        navigation.didSelectArticle(article.id)
+        store.dismissError()
+        XCTAssertEqual(broadcasts, 0, "No agent selection or error existed to clear")
+        token.cancel()
+        XCTAssertEqual(initial, inputs())
+        XCTAssertNotEqual(initial, inputs(.feed(feed.id)))
+        XCTAssertNotEqual(initial, inputs(group: [.account("local-default")]))
+        store.markRead(article)
+        let read = inputs()
+        XCTAssertNotEqual(initial, read, "The sidebar must show the new unread count")
+        store.foldersByAccount["local-default"] = ["Folder"]
+        XCTAssertNotEqual(read, inputs())
+        let grouped = inputs()
+        store.feedsByAccount["local-default"]?[0].title = "Renamed"
+        XCTAssertNotEqual(grouped, inputs())
+    }
+
     func testScopeSwitchKeepsRowsAndHeaderUntilLatestPageCommits() async throws {
         let memory = TimelinePresentationMemory()
         let a = TimelinePresentationMemory.DisplayContext(selection: .folder(accountID: "one", folderName: "A"),
@@ -199,6 +229,29 @@ final class TimelinePresentationTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(applied, [2, 4, 5])
+    }
+
+    func testReaderPrefetchFollowsStableRowsAndCancelsWithThePage() async throws {
+        let memory = TimelinePresentationMemory()
+        var prepared: [[String]] = []
+        memory.scheduleReaderPrefetch(["leaving"]) { prepared.append($0) }
+        let generation = memory.beginSwitch()
+        memory.scheduleReaderPrefetch(["switching"]) { prepared.append($0) }
+        let context = TimelinePresentationMemory.DisplayContext(selection: .unread, unreadOnly: false, scope: .unread)
+        XCTAssertTrue(memory.commitSwitch(generation, context: context) {})
+        memory.scheduleReaderPrefetch(["scrolled-out"]) { prepared.append($0) }
+        memory.scheduleReaderPrefetch([]) { _ in XCTFail("Empty viewport") }
+        memory.scheduleReaderPrefetch(["visible"]) { prepared.append($0) }
+        memory.scheduleReaderPrefetch(["visible"]) { _ in XCTFail("Unchanged viewport restarted preparation") }
+        XCTAssertTrue(prepared.isEmpty)
+        for _ in 0..<100 where prepared.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(prepared, [["visible"]])
+        memory.scheduleReaderPrefetch(["leaving"]) { prepared.append($0) }
+        memory.resetScope()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(prepared, [["visible"]])
     }
 
     func testLoadedTimelineNavigationUsesOnlyMatchingScopeAndRevision() {

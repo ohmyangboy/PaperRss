@@ -35,6 +35,11 @@ final class ReaderMediaLoadingProbe: NSObject, WKNavigationDelegate, WKURLScheme
           of: "\\(nextArticleMessageName)", with: "paperRssNextArticle"
         ).replacingOccurrences(of: "\\(focusListMessageName)", with: "paperRssFocusList")
         .replacingOccurrences(of: "\\(documentReadyMessageName)", with: "paperRssDocumentReady")
+        .replacingOccurrences(of: "\\(documentPaintedMessageName)", with: "paperRssDocumentPainted")
+      guard !script.contains("\\(") else {
+        print("FAIL: \(name) 仍有未展开的 Swift 插值")
+        exit(1)
+      }
       config.userContentController.addUserScript(
         WKUserScript(
           source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient)
@@ -67,7 +72,7 @@ final class ReaderMediaLoadingProbe: NSObject, WKNavigationDelegate, WKURLScheme
         in: .defaultClient)
       try? await Task.sleep(for: .milliseconds(100))
       print("didFinish=\(finished), DOM ready=\(ready), 下一篇=\(next)")
-      exit(!finished && next ? 0 : 1)
+      exit(ready && !finished && next ? 0 : 1)
     }
   }
 }

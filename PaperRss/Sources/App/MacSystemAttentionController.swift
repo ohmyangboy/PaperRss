@@ -96,7 +96,7 @@ final class MacSystemAttentionController: NSObject, ObservableObject {
     private let store: AppStore
     private let navigation: AppNavigationModel
     private let preferences: UserDefaults
-    private let notificationCenter: UNUserNotificationCenter
+    private let notificationCenter: UNUserNotificationCenter?
     private var cancellables: Set<AnyCancellable> = []
     private weak var application: NSApplication?
     private var hasStarted = false
@@ -108,7 +108,7 @@ final class MacSystemAttentionController: NSObject, ObservableObject {
         store: AppStore,
         navigation: AppNavigationModel,
         preferences: UserDefaults = .standard,
-        notificationCenter: UNUserNotificationCenter = .current()
+        notificationCenter: UNUserNotificationCenter? = nil
     ) {
         self.store = store
         self.navigation = navigation
@@ -131,7 +131,8 @@ final class MacSystemAttentionController: NSObject, ObservableObject {
         guard !hasStarted else { return }
         self.application = application
         hasStarted = true
-        notificationCenter.delegate = self
+        // 只有真正启动应用窗口后才需要系统通知服务。独立的阅读窗口测试没有 App 包。
+        (notificationCenter ?? .current()).delegate = self
         observeStore()
         observeWindowVisibility()
         updateDockBadge()

@@ -1,6 +1,22 @@
 import Foundation
 
 public enum ArticleExtractor {
+    // These expressions are immutable. In a long feed the same grammar is used
+    // thousands of times across scoring, sanitizing and paragraph annotation.
+    private static let tagExpression = try! NSRegularExpression(
+        pattern: #"(?is)</?([a-z][a-z0-9]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#
+    )
+    private static let attributeExpression = try! NSRegularExpression(
+        pattern: #"(?is)([a-z][a-z0-9:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?"#
+    )
+    private static let breakExpression = try! NSRegularExpression(pattern: #"(?i)<br\b"#)
+    private static let paragraphExpression = try! NSRegularExpression(pattern: #"(?is)<p\b[^>]*>.*?</p>"#)
+    private static let mediaExpression = try! NSRegularExpression(pattern: #"(?is)<(img|figure|video)\b[^>]*>"#)
+    private static let linkExpression = try! NSRegularExpression(pattern: #"(?is)<a\b[^>]*>(.*?)</a>"#)
+    private static let needsTextNormalization = try! NSRegularExpression(pattern: #"[<&\t\n]|  |\s[,.;:!?]"#)
+    private static let interactiveExpression = try! NSRegularExpression(
+        pattern: #"(?is)<(a|button|input|select|textarea|svg|form)\b"#
+    )
     private static let positiveContainerTokens = [
         "article", "content", "post", "entry", "main", "body", "story", "detail",
         "text", "rich-text", "article-body", "post-content", "entry-content",
@@ -17,6 +33,9 @@ public enum ArticleExtractor {
         public var text: String
         public var html: String
         public var imageURLs: [URL]
+        // Only a validated paragraph stream can produce the reader index while
+        // extracting. Rich HTML still uses the full reader block adapter.
+        var readerBody: (paragraphs: [ReaderParagraph], annotatedHTML: String)?
 
         public init(text: String, html: String, imageURLs: [URL]) {
             self.text = text
@@ -158,10 +177,10 @@ public enum ArticleExtractor {
     }
 
     static func parseAttributesMap(from source: String) -> [String: String] {
-        guard let expression = try? NSRegularExpression(pattern: "(?is)([a-z][a-z0-9:-]*)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+)))?") else { return [:] }
+        guard !source.isEmpty else { return [:] }
         let range = NSRange(source.startIndex..., in: source)
         var map: [String: String] = [:]
-        expression.enumerateMatches(in: source, range: range) { match, _, _ in
+        attributeExpression.enumerateMatches(in: source, range: range) { match, _, _ in
             guard let match, let nameRange = Range(match.range(at: 1), in: source) else { return }
             let name = source[nameRange].lowercased()
             let valueRange = [2, 3, 4].lazy.compactMap { index -> Range<String.Index>? in
@@ -216,9 +235,117 @@ public enum ArticleExtractor {
         return repairedHTML
     }
 
+    /// A long stream of text blocks doesn't need a second container scan, attribute
+    /// pass and loose-text wrapping pass. Accept only complete, balanced blocks.
+    /// Any other markup (including inline HTML) goes through the full extractor.
+    private static func textBlocks(in html: String, readerTitle: String?) -> Content? {
+        guard html.utf8.count >= 8_192 else { return nil }
+        var body = html[...]
+        let article = body.hasPrefix("<article>") && body.hasSuffix("</article>")
+        if article { body = body.dropFirst(9).dropLast(10) }
+        var starts: [Int] = []
+        var paragraphs = 0
+        var largestChild: Int?
+        var output = ""
+        output.reserveCapacity(body.utf8.count)
+        var indexed: [ReaderParagraph] = []
+        var annotated = ""
+        if readerTitle != nil { annotated.reserveCapacity(body.utf8.count) }
+        func appendMarkup(_ markup: String) {
+            output += markup
+            if readerTitle != nil { annotated += markup }
+        }
+        var text = ""
+        var openParagraph = false
+        var lastClass: (tag: Substring, clean: String)?
+        var cursor = body.startIndex
+        while cursor < body.endIndex {
+            let bytes = body.utf8[cursor...]
+            let end = bytes.firstIndex(of: UInt8(ascii: "<")) ?? body.endIndex
+            guard end.samePosition(in: html) != nil else { return nil }
+            let run = body[cursor..<end]
+            if openParagraph {
+                text += run
+            } else if !run.utf8.allSatisfy({ $0 == 32 || $0 == 10 || $0 == 9 }) {
+                return nil
+            } else if !run.isEmpty {
+                appendMarkup(String(run))
+            }
+            guard end != body.endIndex else { break }
+            guard let close = body.utf8[end...].firstIndex(of: UInt8(ascii: ">")),
+                  let next = body.utf8.index(after: close).samePosition(in: html) else { return nil }
+            cursor = next
+            let tag = body[end..<next]
+            if openParagraph {
+                guard tag == "</p>" else { return nil }
+                let block = "<p>\(run)</p>"
+                output += block
+                if readerTitle != nil {
+                    let original = leafText(block)
+                    if original.isEmpty {
+                        annotated += block
+                    } else {
+                        let id = "p\(indexed.count)"
+                        indexed.append(ReaderParagraph(id: id, original: original))
+                        annotated += annotatedReaderBlock(block, id: id)
+                    }
+                }
+                // Inter-block whitespace and closing divs collapse into the
+                // paragraph delimiter in String.plainText.
+                text += "\n\n"
+                openParagraph = false
+                paragraphs += 1
+            } else if tag == "<p>" {
+                openParagraph = true
+            } else if article && tag == "</div>" {
+                guard let start = starts.popLast() else { return nil }
+                largestChild = max(largestChild ?? 0, paragraphs - start)
+                appendMarkup("</div>")
+            } else if article && (tag == "<div>" || tag.hasPrefix("<div class=\"")) {
+                starts.append(paragraphs)
+                if tag == "<div>" {
+                    appendMarkup("<div>")
+                } else if let lastClass, lastClass.tag == tag {
+                    appendMarkup(lastClass.clean)
+                } else {
+                    guard tag.utf8.count >= 14, tag.hasSuffix("\">"), tag.dropFirst(12).dropLast(2).utf8.allSatisfy({
+                        (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0)
+                            || $0 == 32 || $0 == 45 || $0 == 95
+                    }) else { return nil }
+                    let attributes = sanitizedAttributes(String(tag.dropFirst(4).dropLast()), for: "div", baseURL: nil)
+                    let clean = "<div\(attributes)>"
+                    lastClass = (tag, clean)
+                    appendMarkup(clean)
+                }
+            } else {
+                return nil
+            }
+        }
+        guard !openParagraph, starts.isEmpty, paragraphs >= 2 else { return nil }
+        // The outer article must win even if its best child has every possible bonus.
+        if let largestChild, Double(articleBonus + paragraphs * paragraphBonus) <= scoreUpperBound(paragraphs: largestChild) {
+            return nil
+        }
+        var content = Content(text: text.normalizingExtractedText,
+                              html: output.trimmingCharacters(in: .whitespacesAndNewlines), imageURLs: [])
+        if let title = readerTitle?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if !title.isEmpty { indexed.insert(ReaderParagraph(id: "title", original: title), at: 0) }
+            content.readerBody = (indexed, annotated.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return content
+    }
+
     public static func content(from html: String, baseURL: URL?) -> Content {
+        content(from: html, baseURL: baseURL, readerTitle: nil)
+    }
+
+    static func content(from html: String, baseURL: URL?, readerTitle: String?) -> Content {
         let normalized = ArticleMarkupNormalizer.normalize(html, baseURL: baseURL)
-        let cleaned = stripNoiseBlocks(normalized)
+        let stripped = stripNoiseBlocks(normalized)
+        if stripped.utf8.count == normalized.utf8.count, let blocks = textBlocks(in: stripped, readerTitle: readerTitle) {
+            return blocks
+        }
+        let cleaned = stripped
             .replacingOccurrences(of: "(?is)<(script|style|noscript|svg|canvas|iframe|form|nav|footer|aside)[^>]*>.*?</\\1>", with: " ", options: .regularExpression)
             .replacingOccurrences(of: "(?is)<!--.*?-->", with: " ", options: .regularExpression)
         // 网页兜底路径的页面 chrome（站点导航、作者行、点赞/分享工具栏、
@@ -243,17 +370,14 @@ public enum ArticleExtractor {
     /// 点赞/分享工具栏、订阅 CTA 都具备这一结构特征；只含标题与文本的正文块不受影响。
     /// 复用既有通用词表，不引入站点专属规则。
     private static func stripInteractiveChromeBlocks(_ html: String) -> String {
+        guard interactiveExpression.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)) != nil
+        else { return html }
         let candidates = scanBalancedContainers(
             from: html,
             targetTags: ["article", "main", "section", "div", "header", "nav", "footer", "aside", "form", "ul", "ol"]
         )
-        guard !candidates.isEmpty,
-              let interactiveExpression = try? NSRegularExpression(pattern: "(?is)<(a|button|input|select|textarea|svg|form)\\b") else {
-            return html
-        }
-
         var removals: [Range<String.Index>] = []
-        for candidate in candidates {
+        for candidate in candidates where !candidate.attributes.isEmpty {
             let attrMap = parseAttributesMap(from: candidate.attributes)
             let classAndID = "\(attrMap["class"] ?? "") \(attrMap["id"] ?? "")"
             guard matchesNegativeContainerToken(classAndID),
@@ -345,28 +469,58 @@ public enum ArticleExtractor {
         let endOffset: Int
     }
 
+    // 评分与上界共用同一组权重。链接密度只可能降低正分。
+    private static let articleBonus = 40
+    private static let tokenBonus = 30
+    private static let paragraphBonus = 12
+    private static let mediaBonus = 15
+    private static let mediaLimit = 4
+    private static let maximumTextBonus = 150
+
+    private static func scoreUpperBound(paragraphs: Int) -> Double {
+        Double(articleBonus + positiveContainerTokens.count * tokenBonus + paragraphs * paragraphBonus
+               + mediaLimit * mediaBonus + maximumTextBonus)
+    }
+
     /// 基于语义标签、通用 class 词元、段落/媒体密度与链接密度评估并提取最佳正文容器
     private static func extractBestArticleContainer(from html: String, baseURL: URL?) -> String? {
         let candidates = scanBalancedContainers(from: html)
         guard !candidates.isEmpty else { return nil }
 
-        var bestScore: Double = -100
+        var bestScore: Double = 35
         var bestCandidate: ScannedContainer?
 
-        for candidate in candidates {
+        // 容器按闭合顺序排列。先看外层，记录它前面尚未评分的候选最多能拿多少分。
+        // 无链接且已稳胜时无需将整篇文章额外转换一遍纯文本。平分时仍取先闭合的候选。
+        var upperBound = 0.0
+        let bounds = candidates.map { candidate in
+            let body = candidate.innerHTML
+            let count = paragraphExpression.numberOfMatches(in: body, range: NSRange(body.startIndex..., in: body))
+            let maximum = scoreUpperBound(paragraphs: count)
+            let earlierMaximum = upperBound
+            upperBound = max(upperBound, maximum)
+            return (paragraphs: count, maximum: maximum, earlierMaximum: earlierMaximum)
+        }
+        for index in candidates.indices.reversed() {
+            let bound = bounds[index]
+            guard bound.maximum >= bestScore else { continue }
+            let candidate = candidates[index]
             // RSSHub 约定 class 含 rsshub-quote 的容器是“内嵌引用内容”，
             // 永远不是正文容器。转推/引用推文的描述把推文主文本放在顶层，
             // 只把被引用推文包进该容器；若让它参与评分，富媒体引用（多图）
             // 会以高分胜出并被当作正文容器，导致容器外的推文主内容整体丢弃。
             if isEmbeddedQuoteContainer(candidate) { continue }
-            let score = scoreCandidateContainer(tag: candidate.tag, attributes: candidate.attributes, bodyHTML: candidate.innerHTML)
-            if score > bestScore {
+            let score = scoreCandidateContainer(
+                tag: candidate.tag, attributes: candidate.attributes, bodyHTML: candidate.innerHTML,
+                paragraphCount: bound.paragraphs, winningThreshold: max(bestScore, bound.earlierMaximum)
+            )
+            if score >= bestScore {
                 bestScore = score
                 bestCandidate = candidate
             }
         }
 
-        guard bestScore >= 35, let bestCandidate else { return nil }
+        guard let bestCandidate else { return nil }
 
         // 片段型候选护栏：Substack 等「全文 Feed」的正文是顶层平铺的段落流，
         // 没有包裹全文的容器；评分器会把带 figcaption 的图片 div 或长脚注 div
@@ -378,12 +532,14 @@ public enum ArticleExtractor {
         // Some layouts keep a cover or media rail in a sibling of the text
         // container. Expand only to the nearest containing candidate when it
         // adds media without adding a substantial amount of unrelated text.
+        let parents = candidates.filter {
+            $0.startOffset < bestCandidate.startOffset && $0.endOffset > bestCandidate.endOffset
+        }
+        guard !parents.isEmpty else { return bestCandidate.fullHTML }
         let bestMediaCount = mediaCount(in: bestCandidate.fullHTML)
         let bestTextCount = bestCandidate.fullHTML.plainText.count
-        let expandedCandidate = candidates
+        let expandedCandidate = parents
             .filter {
-                $0.startOffset < bestCandidate.startOffset &&
-                $0.endOffset > bestCandidate.endOffset &&
                 mediaCount(in: $0.fullHTML) > bestMediaCount &&
                 $0.fullHTML.plainText.count <= bestTextCount + max(120, bestTextCount / 4) &&
                 isLowNoiseContainer($0) &&
@@ -458,10 +614,8 @@ public enum ArticleExtractor {
         from html: String,
         targetTags: Set<String> = ["article", "main", "section", "div"]
     ) -> [ScannedContainer] {
-        let tagPattern = "(?is)</?([a-z][a-z0-9]*)\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>"
-        guard let expression = try? NSRegularExpression(pattern: tagPattern) else { return [] }
         let range = NSRange(html.startIndex..., in: html)
-        let matches = expression.matches(in: html, range: range)
+        let matches = tagExpression.matches(in: html, range: range)
 
         struct OpenTag {
             let name: String
@@ -481,13 +635,11 @@ public enum ArticleExtractor {
 
             let tagName = String(html[nameRange]).lowercased()
             guard targetTags.contains(tagName) else { continue }
-            let attrString = String(html[attrRange])
             let tagString = html[fullRange]
-            let isClosing = tagString.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+            let isClosing = tagString.hasPrefix("</")
 
             if isClosing {
-                if var tagStack = stacks[tagName], let opened = tagStack.popLast() {
-                    stacks[tagName] = tagStack
+                if let opened = stacks[tagName]?.popLast() {
                     let inner = String(html[opened.innerStart..<fullRange.lowerBound])
                     let full = String(html[opened.tagStart..<fullRange.upperBound])
                     candidates.append(
@@ -503,7 +655,7 @@ public enum ArticleExtractor {
                     )
                 }
             } else {
-                let opened = OpenTag(name: tagName, attributes: attrString, tagStart: fullRange.lowerBound,
+                let opened = OpenTag(name: tagName, attributes: String(html[attrRange]), tagStart: fullRange.lowerBound,
                                      innerStart: fullRange.upperBound, startOffset: match.range.location)
                 stacks[tagName, default: []].append(opened)
             }
@@ -512,12 +664,15 @@ public enum ArticleExtractor {
         return candidates
     }
 
-    private static func scoreCandidateContainer(tag: String, attributes: String, bodyHTML: String) -> Double {
+    private static func scoreCandidateContainer(
+        tag: String, attributes: String, bodyHTML: String,
+        paragraphCount: Int? = nil, winningThreshold: Double = 35
+    ) -> Double {
         var score: Double = 0
 
         // 1. 语义标签基础分
         switch tag {
-        case "article": score += 40
+        case "article": score += Double(articleBonus)
         case "main": score += 30
         case "section": score += 15
         default: score += 5
@@ -528,46 +683,59 @@ public enum ArticleExtractor {
         let classAndID = "\(attrMap["class"] ?? "") \(attrMap["id"] ?? "")".lowercased()
 
         for token in positiveContainerTokens {
-            if classAndID.contains(token) { score += 30 }
+            if classAndID.contains(token) { score += Double(tokenBonus) }
         }
         for token in negativeContainerTokens {
             if classAndID.contains(token) { score -= 45 }
         }
 
         // 3. 语义段落数
-        let pCount = (try? NSRegularExpression(pattern: "(?is)<p\\b[^>]*>.*?</p>"))?.numberOfMatches(in: bodyHTML, range: NSRange(bodyHTML.startIndex..., in: bodyHTML)) ?? 0
-        score += Double(pCount * 12)
+        let range = NSRange(bodyHTML.startIndex..., in: bodyHTML)
+        let pCount = paragraphCount ?? paragraphExpression.numberOfMatches(in: bodyHTML, range: range)
+        score += Double(pCount * paragraphBonus)
 
         // 4. 图片与多媒体数
-        let imgCount = (try? NSRegularExpression(pattern: "(?is)<(img|figure|video)\\b[^>]*>"))?.numberOfMatches(in: bodyHTML, range: NSRange(bodyHTML.startIndex..., in: bodyHTML)) ?? 0
-        score += Double(min(4, imgCount) * 15)
+        let imgCount = mediaExpression.numberOfMatches(in: bodyHTML, range: range)
+        score += Double(min(mediaLimit, imgCount) * mediaBonus)
 
-        // 5. 纯文本长度
-        let plain = bodyHTML.plainText
-        score += Double(min(150, plain.count / 10))
+        // 5. 无链接就没有密度惩罚。严格超过其余候选的最高可能分才能提前结束。
+        let linkedCharacters = linkTextCount(in: bodyHTML)
+        if score > winningThreshold, linkedCharacters == 0 { return score }
+        let textCount = leafText(bodyHTML).count
+        score += Double(min(maximumTextBonus, textCount / 10))
 
         // 6. 链接文本密度计算
-        let linkPattern = "(?is)<a\\b[^>]*>(.*?)</a>"
-        if let regex = try? NSRegularExpression(pattern: linkPattern) {
-            let matches = regex.matches(in: bodyHTML, range: NSRange(bodyHTML.startIndex..., in: bodyHTML))
-            var linkTextCount = 0
-            for match in matches {
-                if let r = Range(match.range(at: 1), in: bodyHTML) {
-                    linkTextCount += String(bodyHTML[r]).plainText.count
-                }
+        if textCount > 0 {
+            let linkDensity = Double(linkedCharacters) / Double(textCount)
+            if linkDensity > 0.35 {
+                score *= max(0.05, 1.0 - linkDensity * 1.5)
             }
-            if plain.count > 0 {
-                let linkDensity = Double(linkTextCount) / Double(plain.count)
-                if linkDensity > 0.35 {
-                    score *= max(0.05, 1.0 - linkDensity * 1.5)
-                }
-                if linkDensity > 0.55 {
-                    score -= 150
-                }
+            if linkDensity > 0.55 {
+                score -= 150
             }
         }
 
         return score
+    }
+
+    static func linkTextCount(in html: String) -> Int {
+        var count = 0
+        linkExpression.enumerateMatches(in: html, range: NSRange(html.startIndex..., in: html)) { match, _, _ in
+            guard let match, let range = Range(match.range(at: 1), in: html) else { return }
+            count += leafText(String(html[range])).count
+        }
+        return count
+    }
+
+    /// Skip the full HTML-to-text pipeline only where none of its substitutions
+    /// apply. Preserve whitespace, punctuation and entity semantics otherwise.
+    private static func leafText(_ source: String) -> String {
+        let text = source.hasPrefix("<p>") && source.hasSuffix("</p>")
+            ? String(source.dropFirst(3).dropLast(4)) : source
+        guard needsTextNormalization.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil else {
+            return source.plainText
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func stripNoiseBlocks(_ html: String) -> String {
@@ -584,7 +752,7 @@ public enum ArticleExtractor {
 
         for _ in 0..<3 {
             let updated = current.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
-            if updated.count == current.count { break }
+            if updated.utf8.count == current.utf8.count { break }
             current = updated
         }
         return current
@@ -614,14 +782,13 @@ public enum ArticleExtractor {
             "msgroup", "msline", "msrow", "mstack"
         ]
         let voidTags: Set<String> = ["br", "hr", "img", "source"]
-        let tagPattern = "(?is)</?([a-z][a-z0-9]*)\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>"
-        guard let expression = try? NSRegularExpression(pattern: tagPattern) else { return "" }
         let range = NSRange(withoutExecutableBlocks.startIndex..., in: withoutExecutableBlocks)
         var result = ""
+        result.reserveCapacity(withoutExecutableBlocks.utf8.count)
         var cursor = withoutExecutableBlocks.startIndex
         var imageIndex = 0
 
-        expression.enumerateMatches(in: withoutExecutableBlocks, range: range) { match, _, _ in
+        tagExpression.enumerateMatches(in: withoutExecutableBlocks, range: range) { match, _, _ in
             guard let match, let tagRange = Range(match.range, in: withoutExecutableBlocks),
                   let nameRange = Range(match.range(at: 1), in: withoutExecutableBlocks),
                   let attributesRange = Range(match.range(at: 2), in: withoutExecutableBlocks) else { return }
@@ -631,7 +798,7 @@ public enum ArticleExtractor {
             let name = withoutExecutableBlocks[nameRange].lowercased()
             guard allowedTags.contains(name) else { return }
             let sourceTag = withoutExecutableBlocks[tagRange]
-            let isClosingTag = sourceTag.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+            let isClosingTag = sourceTag.hasPrefix("</")
             if isClosingTag {
                 if !voidTags.contains(name) { result += "</\(name)>" }
             } else {
@@ -665,15 +832,15 @@ public enum ArticleExtractor {
             "figcaption", "dt", "dd", "table", "thead", "tbody", "tfoot", "tr", "ul", "ol", "hr"
         ]
         let voidTags: Set<String> = ["br", "hr", "img", "source"]
-        let tagPattern = "(?is)</?([a-z][a-z0-9]*)\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>"
-        guard let expression = try? NSRegularExpression(pattern: tagPattern) else { return html }
         let range = NSRange(html.startIndex..., in: html)
         var output = ""
+        output.reserveCapacity(html.utf8.count)
         var stack: [String] = []
         var loose = ""
         var cursor = html.startIndex
 
         func flush() {
+            guard !loose.isEmpty else { return }
             let trimmed = loose.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.plainText.isEmpty {
                 output += loose
@@ -683,7 +850,7 @@ public enum ArticleExtractor {
             loose = ""
         }
 
-        expression.enumerateMatches(in: html, range: range) { match, _, _ in
+        tagExpression.enumerateMatches(in: html, range: range) { match, _, _ in
             guard let match,
                   let tagRange = Range(match.range, in: html),
                   let nameRange = Range(match.range(at: 1), in: html) else { return }
@@ -693,7 +860,7 @@ public enum ArticleExtractor {
 
             let tag = html[tagRange]
             let name = html[nameRange].lowercased()
-            let isClosing = tag.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+            let isClosing = tag.hasPrefix("</")
             if isClosing {
                 if stack.isEmpty && !voidTags.contains(name) {
                     // An inline closing tag at top level belongs to the loose
@@ -798,11 +965,10 @@ public enum ArticleExtractor {
                   let nameRange = Range(token.range(at: 1), in: html) else { continue }
             let tag = html[nameRange].lowercased()
             let sourceTag = html[tokenRange]
-            let isClosing = sourceTag.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+            let isClosing = sourceTag.hasPrefix("</")
             if !isClosing {
-                for index in stack.indices {
-                    stack[index].hasNestedReaderBlock = true
-                }
+                // Earlier ancestors were marked when their direct child opened.
+                if !stack.isEmpty { stack[stack.count - 1].hasNestedReaderBlock = true }
                 stack.append((tag, tokenRange.lowerBound, false))
                 continue
             }
@@ -987,9 +1153,7 @@ public enum ArticleExtractor {
     }
 
     private static func listBlockPlan(in block: String) -> ReaderListPlan? {
-        let tagPattern = "(?is)</?([a-z][a-z0-9]*)\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>"
-        guard let expression = try? NSRegularExpression(pattern: tagPattern) else { return nil }
-        let matches = expression.matches(in: block, range: NSRange(block.startIndex..., in: block))
+        let matches = tagExpression.matches(in: block, range: NSRange(block.startIndex..., in: block))
 
         struct HTMLToken {
             let range: Range<String.Index>
@@ -1143,9 +1307,8 @@ public enum ArticleExtractor {
     /// 仅以段落直属的连续 br 为分隔符。保留原始片段和属性，源码换行不参与拆分。
     /// 嵌套链接/强调内部的 br、未闭合标签和纯媒体片段均保守保留，避免拆坏结构。
     private static func splitHTMLParagraphAtExplicitBreaks(_ block: String) -> [String]? {
-        let pattern = "(?is)</?([a-z][a-z0-9]*)\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>"
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let tokens = expression.matches(in: block, range: NSRange(block.startIndex..., in: block))
+        guard breakExpression.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)) != nil else { return nil }
+        let tokens = tagExpression.matches(in: block, range: NSRange(block.startIndex..., in: block))
         guard let first = tokens.first, let last = tokens.last,
               let opening = Range(first.range, in: block),
               let closing = Range(last.range, in: block), opening.upperBound <= closing.lowerBound,
@@ -1240,6 +1403,7 @@ public enum ArticleExtractor {
             paragraphs.append(ReaderParagraph(id: "title", original: title))
         }
         var rendered = ""
+        if rendersHTML { rendered.reserveCapacity(html.utf8.count) }
         var cursor = html.startIndex
         var paragraphIndex = 0
         let segmentsByID = Dictionary(segments.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
@@ -1249,7 +1413,7 @@ public enum ArticleExtractor {
             let block = String(html[match.range])
             cursor = match.range.upperBound
 
-            let original = block.plainText
+            let original = leafText(block)
             if original.isEmpty {
                 if rendersHTML { rendered += block }
                 continue
@@ -1264,7 +1428,7 @@ public enum ArticleExtractor {
             if collectsParagraphs {
                 for (index, fragment) in plan.fragments.enumerated() {
                     let id = plan.fragments.count > 1 ? "p\(paragraphIndex)_\(index)" : "p\(paragraphIndex)"
-                    paragraphs.append(ReaderParagraph(id: id, original: fragment.plainText))
+                    paragraphs.append(ReaderParagraph(id: id, original: fragment == block ? original : fragment.plainText))
                 }
             }
             if !rendersHTML {
@@ -1319,7 +1483,7 @@ public enum ArticleExtractor {
                 let id = fragments.count > 1 ? "p\(paragraphIndex)_\(index)" : "p\(paragraphIndex)"
                 let translationHTML: String?
                 if let segment = segmentsByID[id],
-                   fragment.plainText.isSameReaderParagraph(as: segment.original) {
+                   (fragment == block ? original : fragment.plainText).isSameReaderParagraph(as: segment.original) {
                     translationHTML = translationMarkup(for: segment.translation, id: id)
                 } else if pendingIDs.contains(id) {
                     translationHTML = pendingTranslationMarkup(for: id)
@@ -1461,6 +1625,8 @@ public enum ArticleExtractor {
             return attributes.joined()
         }
 
+        // Media elements above and video below add defaults even with no attributes.
+        if source.isEmpty && tag != "video" { return "" }
         var allowed: Set<String>
         switch tag {
         case "a": allowed = ["href", "title"]
@@ -1482,12 +1648,10 @@ public enum ArticleExtractor {
         default: allowed = []
         }
         allowed.insert("lang")
-        guard !allowed.isEmpty,
-              let expression = try? NSRegularExpression(pattern: "(?is)([a-z][a-z0-9:-]*)(?:\\s*=\\s*(?:\\\"([^\\\"]*)\\\"|'([^']*)'|([^\\s>]+)))?") else { return "" }
         let range = NSRange(source.startIndex..., in: source)
         var attributes: [String] = []
         var seenNames = Set<String>()
-        expression.enumerateMatches(in: source, range: range) { match, _, _ in
+        attributeExpression.enumerateMatches(in: source, range: range) { match, _, _ in
             guard let match, let nameRange = Range(match.range(at: 1), in: source) else { return }
             let name = source[nameRange].lowercased()
             guard allowed.contains(name), seenNames.insert(name).inserted else { return }
